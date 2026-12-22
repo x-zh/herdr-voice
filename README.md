@@ -1,11 +1,11 @@
 # herdr-voice
 
-Push-to-talk voice typing for the [Herdr app](https://herdr.dev). Hold **Space** in any terminal pane and talk. Your words appear in the prompt as you speak. Let go of Space to finish.
+Push-to-talk voice typing for the [Herdr app](https://herdr.dev). Hold **Space** in any terminal pane and talk; a small pill shows your words as you speak. Let go, and the finished text is typed into the prompt.
 
-- Works with Claude Code and any other program, including terminals on **remote machines**. Audio is recorded and transcribed on the computer in front of you, then typed into the pane.
+- Works with Claude Code and any other program, including terminals on **remote machines**. Audio is recorded and transcribed on the computer in front of you, then pasted into the pane.
 - Runs fully offline with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and the `large-v3-turbo` model. It handles English, Chinese and about 100 other languages, and detects the language by itself.
-- Tapping Space still types a space. Holding it is detected through key repeat, the same way Claude Code's `/voice` does it.
-- Pressing Enter before the text is finished is safe: Enter waits until the final text is typed, then goes through.
+- Tapping Space still types a space.
+- Pressing Enter right after letting go is safe: it waits until the text is in.
 
 ## Install
 
@@ -25,12 +25,9 @@ irm https://raw.githubusercontent.com/x-zh/herdr-voice/main/install.ps1 | iex
 
 The installer:
 
-1. Installs whatever is missing:
-   - `ffmpeg`, `whisper.cpp` and `node`, through Homebrew on macOS;
-   - `ffmpeg` and `node` through winget on Windows, plus the whisper.cpp release, using the CUDA build when an NVIDIA GPU is present.
-2. Downloads the speech model (~550 MB) to `~/.herdr-voice/models`.
-3. Copies the mod to `~/.config/herdr-app/mods/voice` and opens its small mic window.
-4. Adds `"space": "voice.space"` and `"enter": "voice.enter"` to the `terminal` section of `keys.json`. It saves a backup first, to `~/.herdr-voice/keys.json.before-voice`.
+1. Installs `ffmpeg` and `whisper.cpp` if they're missing: with Homebrew on macOS; on Windows with winget and the whisper.cpp release (the CUDA build when there's an NVIDIA GPU).
+2. Downloads the speech model (~550 MB) to `~/.herdr-voice/models`, and writes `~/.herdr-voice/config.json`.
+3. Copies the mod to `~/.config/herdr-app/mods/voice` and opens it. The mod adds `"space": "voice.space"` to the `terminal` section of `keys.json`; your old file is saved to `~/.herdr-voice/keys.json.before-voice` first.
 
 To update, run the same command again.
 
@@ -38,65 +35,51 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 ## Using it
 
-A small pill appears at the bottom center of the window while you talk, and hides when idle. It re-centers itself each time Herdr starts; after resizing the window, open **Voice typing: show the mic** from the palette to re-center it. It shows what's happening:
-
 | Pill | Meaning |
 |---|---|
-| amber, blinking: "Starting mic…" | keep holding Space; start talking when it turns red |
-| red, breathing, with level bars: "Listening" | talk; the bars move with your voice and the text appears as you go |
-| blue, spinner: "Finishing…" | you let go; the last words are going in. Enter pressed now waits for them |
-| green ✓ | done |
+| amber: "Starting mic…" | keep holding; start talking when it turns red |
+| red, with level bars | talk; the pill previews the latest words |
+| blue: "Finishing…" | you let go; the whole take is being transcribed (about a second for 40 s of speech on a GPU) |
+| green ✓ | typed |
 
-Things to know:
-- **How the live text works:** at each pause, and every few seconds during long speech, the text so far is locked in and never changes again. Only the last few seconds are re-transcribed, so it stays fast however long you talk.
-- **Don't type other keys (except Space and Enter) until it's green.** The mod edits the prompt by backspacing what it typed. Other keys would garble that.
-- **The mod borrows your clipboard** to paste the text, and puts your clipboard back when the take is done.
-- **Games and other GPU-heavy programs slow it down.** Whisper shares the graphics card. With a game using it fully, each draft can take 3–4 times longer. Lowering the game's frame rate while it's in the background (for example WoW's *Max Background FPS* setting) fixes most of it.
-- **The model stays loaded** in a background `whisper-server` (127.0.0.1:8178) between takes. On a GPU it uses about 1 GB of memory. End the process to free that memory; it starts again on the next hold.
+- **Escape** while holding drops the take.
+- Keys you press before the text is in (such as Enter) are sent right after it, in order.
+- Switching to another window while holding ends the take; the text still goes to the pane you started in.
+- The mod borrows your clipboard to paste, and puts back the text that was on it. An image on the clipboard is lost.
+- The pill sits at the bottom center of the window and is invisible when idle. After resizing the window, open **Voice typing: show the mic** from the palette to center it again.
+- The last take is kept in `~/.config/herdr-app/data/` (`voice-last.wav`, `voice-last.json`), so you can see what it heard. The next take replaces it.
 
 ## Settings
 
-Put settings in `~/.herdr-voice/config.json`. Every key is optional, and changes apply on the next take.
+`~/.herdr-voice/config.json`; changes apply on the next take.
 
-```json
-{
-  "language": "auto",
-  "prompt": "以下是普通话的句子，使用简体中文。",
-  "every": 200,
-  "input": ":0"
-}
-```
-
-- `language`: `"auto"`, `"en"`, `"zh"`, …. Fixing it helps short takes.
-- `prompt`: a hint sentence for Whisper. The one above makes Chinese come out in simplified characters.
-- `every`: rest between live drafts, in ms. Lower is snappier but keeps the GPU busier.
-- `input`: which microphone to use:
-  - macOS: `:0` or `:1` and so on. List them with `ffmpeg -f avfoundation -list_devices true -i ""`.
+- `ffmpeg`, `server`, `model`: paths to ffmpeg, `whisper-server` and the model.
+- `language`: `"auto"` (default), `"en"`, `"zh"`, …. Fixing it helps short takes.
+- `prompt`: a sentence whose style Whisper copies. The default gets punctuation into long takes; `"以下是普通话的句子，使用简体中文。"` makes Chinese come out in simplified characters.
+- `input`: which microphone:
+  - macOS: `":0"`, `":1"`, …. List them with `ffmpeg -f avfoundation -list_devices true -i ""`.
   - Windows: the device name, from `ffmpeg -list_devices true -f dshow -i dummy`.
-- `ffmpeg`, `whisper`, `server`, `model`, `port`: paths and the port, when the defaults aren't right.
-
-To see what the helper found, run `node ~/.config/herdr-app/mods/voice/voice.mjs doctor`.
-
-## If Space or Enter stops working
-
-The Space and Enter bindings work only while the mic window is open. If you closed that window, reopen it from the command palette with **Voice typing: show the mic**. You can also delete the two `voice.` lines from `keys.json`.
-
-To fix everything at once, `ctrl-alt-shift-escape` resets Herdr's keys and layout.
-
-## Uninstall
-
-1. Remove `"space": "voice.space"` and `"enter": "voice.enter"` from `~/.config/herdr-app/keys.json`.
-2. Delete `~/.config/herdr-app/mods/voice` and `~/.herdr-voice`.
+  - or a list of ffmpeg input arguments, for anything else.
+- `port`: whisper-server's port (default 8178).
 
 ## How it works
 
-- `mod/voice/main.js` is the Herdr mod: the pill window, hold detection and typing.
-  - It tells a hold from a tap by how fast Space events arrive (key repeat).
-  - It types drafts by backspacing only the part that changed and pasting the new ending.
-- `mod/voice/voice.mjs` is a Node helper that does the same on every platform.
-  - It records with ffmpeg: avfoundation on macOS, dshow on Windows, PulseAudio on Linux.
-  - While you talk, it sends the audio since the last locked-in point to `whisper-server`, and writes each draft to `~/.herdr-voice/run/partial.json` and the mic level to `run/level`.
-  - When you let go, it does a final pass.
-  - Pieces are cut where Whisper's own segments end (with a short overlap), not by loudness, so quiet voices aren't mistaken for silence. Whisper's stock inventions for silence ("Thank you.") are dropped unless the audio under them is louder than the room.
+It's one file, `mod/voice/main.js`:
+
+1. Key repeat tells a hold from a tap. On a hold, the pill takes the keyboard, so it gets the real key-up.
+2. ffmpeg streams the microphone to the mod over a local socket. Audio stays in memory until you let go.
+3. When you let go (plus 0.35 s, for the end of the last word), the whole take goes to `whisper-server` once, and the text is pasted once. Whisper is never asked to finish from a short piece of audio: it makes things up, and the end of what you said is lost.
+
+`whisper-server` keeps the model loaded between takes (about 1 GB of GPU memory). The mod starts it through herdr-core as the terminal `voice-whisper`: `hc read voice-whisper` shows its log, and `hc kill voice-whisper` frees the memory until the next take.
+
+## If Space stops working
+
+Space in terminals works only while the mod is open. Open **Voice typing: show the mic** from the palette, or delete the `"space": "voice.space"` line from `keys.json`. `ctrl-alt-shift-escape` resets Herdr's keys and layout.
+
+## Uninstall
+
+1. Delete `~/.config/herdr-app/mods/voice`.
+2. Remove `"space": "voice.space"` from `~/.config/herdr-app/keys.json`.
+3. Run `hc kill voice-whisper` and delete `~/.herdr-voice`.
 
 MIT license.

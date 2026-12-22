@@ -1,347 +1,336 @@
-// Voice typing for any terminal, local or remote: hold Space to talk; the
-// words appear in the prompt as you speak; release to finish. Audio is
-// recorded and transcribed on THIS computer (ffmpeg + whisper.cpp, see
-// voice.mjs), then typed into the focused pane, so it works for Claude Code
-// running on another machine.
+// Voice typing for any Herdr terminal, local or remote: hold Space, talk, let go.
 //
-// keys.json sends Space and Enter in terminals here ("space": "voice.space",
-// "enter": "voice.enter"). A tap of Space is passed straight on. A hold is
-// told apart by the OS's key repeat, like Claude Code's /voice: the first
-// repeat arrives after the repeat delay, then repeats come every ~30 ms. When
-// they stop, the key was released. Enter (and Space) pressed while a take is
-// still being finished wait until its text is typed, then go through.
+//   hold Space -> ffmpeg streams the mic to this mod (a local socket, in memory)
+//   while held -> the pill previews the words (nothing is typed yet)
+//   let go     -> the WHOLE take is transcribed once and pasted once
 //
-// Live text: the helper writes the text so far to run/partial.json; finished
-// parts of it never change. The mod keeps what it typed, and for each new
-// draft takes back only the changed end (Backspace) and pastes the new end.
+// Whisper is never given a short piece of a take to finish with: from under
+// a second or so of speech it makes things up ("Thank you."), and the end of
+// what you said is lost.
+//
+// The mod binds Space in terminals to itself (keys.json: "space": "voice.space").
+// A tap is passed on. Once it's a hold, the pill takes the keyboard: that gives it the
+// real key-up, and keys pressed before the text is in (Enter) wait their turn.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings, shared, setShared, terminalRows, writeTextFile } from "herdr";
+import { Buffer } from "buffer";
+import net from "net";
+import * as fs from "fs/promises";
+import { exec, hc, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, writeTextFile, checking, props, openOverlay, closeOverlay, settings, shared, setShared, window as appWindow } from "herdr";
 
-const FAST_GAP = 150;    // ms between key repeats (taps are never this close)
-const RELEASE_GAP = 350; // ms without a repeat: released
-const HELPER = `${appHome()}/mods/voice/voice.mjs`;
-const BARS = 14;         // the level meter's history
+const REPEAT = 150;     // ms: three Spaces in a row this close are key repeat, not taps
+const LOST = 700;       // ms without a repeat: let go, even if the key-up never came (you switched windows)
+const TAIL = 350;       // ms of audio kept after you let go: the end of the last word
+const PREVIEW = 12;     // s of audio the preview covers, so it stays quick in long takes
+const RATE = 32000;     // bytes per second: 16 kHz, 16 bit, mono
+const PILL = 8;         // the pill window's version (older ones replace themselves)
+const PILL_W = 460, PILL_H = 30, MARGIN = 8, BARS = 12;
 const RED = "#e5484d", AMBER = "#f5a524", GREEN = "#30a46c";
-const PILL_W = 300, PILL_H = 30;
-const LOG = `${appHome()}/data/voice-last-take.json`; // what the last take did, for debugging
-const wait = (cx, ms) => new Promise((done) => cx.timer.after(ms, () => done()));
-const squash = (s) => s.replace(/\s+/g, "");
+// Whisper copies the style of its prompt: without one, long takes come out with no punctuation.
+const HINT = "Okay, let's see. Here's what I think:";
+let placed = false;     // once per app start, so the pill follows the window's size
+let port = 48170;       // the next take's audio socket
 
-// The text at the bottom of a terminal, without spaces (wrapping and the
-// prompt box's layout don't matter), or null if it has no view here.
-function screenTail(terminal) {
-  const info = terminalRows(terminal, 0, 0);
-  if (!info) return null;
-  const from = Math.max(0, info.total - 40);
-  const r = terminalRows(terminal, from, 40);
-  return r ? squash(r.rows.map((row) => row.cells.map((c) => c.text).join("")).join("")) : null;
+const wait = (cx, ms) => new Promise((done) => cx.timer.after(ms, () => done()));
+
+// ---- settings: ~/.herdr-voice/config.json (the installer writes the paths)
+async function config() {
+  const text = await readTextFile(`${home()}/.herdr-voice/config.json`);
+  const c = text ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
+  return { ffmpeg: "ffmpeg", server: "whisper-server", model: `${home()}/.herdr-voice/models/ggml-large-v3-turbo-q5_0.bin`, language: "auto", port: 8178, prompt: HINT, ...c };
 }
-const PILL = 7;          // the pill window's version (older ones replace themselves)
-// Re-place the pill once per app start (or reload), so it follows a resized window.
-let placedThisRun = false;
-const MARGIN = 8;        // px from the window's bottom edge (centered across it)
+
+// Send Space in terminals here, now that the pill is open to handle it.
+// (Older versions also took Enter: give it back.)
+async function bindSpace() {
+  const file = `${appHome()}/keys.json`, text = await readTextFile(file);
+  const keys = text ? JSON.parse(text.replace(/^\uFEFF/, "")) : {}, t = (keys.terminal ??= {});
+  if (t.space === "voice.space" && t.enter !== "voice.enter") return;
+  if (t.space && t.space !== "voice.space") throw new Error(`Space is already bound to "${t.space}" in keys.json; bind it to "voice.space" to talk`);
+  t.space = "voice.space";
+  if (t.enter === "voice.enter") delete t.enter;
+  await writeTextFile(file, JSON.stringify(keys, null, 2) + "\n", text);
+}
+
+// ---- the mic
+let mic = null; // Windows needs the device's name
+async function micArgs(c) {
+  if (Array.isArray(c.input)) return c.input; // any ffmpeg input
+  const os = appWindow()?.platform;
+  if (os === "macos") return ["-f", "avfoundation", "-i", c.input || ":0"];
+  if (os === "linux") return ["-f", "pulse", "-i", c.input || "default"];
+  if (!c.input && !mic) {
+    const r = await exec(c.ffmpeg, ["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
+    mic = /"([^"]+)"\s+\(audio\)/.exec(r.stderr + r.stdout)?.[1];
+    if (!mic) throw new Error("no microphone found");
+  }
+  return ["-f", "dshow", "-audio_buffer_size", "50", "-i", `audio=${c.input || mic}`];
+}
+
+// ---- Whisper: a whisper-server that keeps the model loaded, run by herdr-core.
+// Its name is unique there, so there is never a second one.
+const serverUp = (c) => fetch(`http://127.0.0.1:${c.port}/`).then((r) => r.ok, () => false);
+async function startServer(cx, c) {
+  if (await serverUp(c)) return;
+  await hc(["run", "--bg", "--no-parent", "--rm", "--name", "voice-whisper", "--",
+    c.server, "-m", c.model, "--host", "127.0.0.1", "--port", String(c.port), "-l", c.language]);
+  for (let i = 0; i < 100; i++) { if (await serverUp(c)) return; await wait(cx, 300); }
+  throw new Error("whisper-server didn't start: see `hc read voice-whisper`");
+}
+
+function wav(pcm) {
+  const h = Buffer.alloc(44), v = new DataView(h.buffer, h.byteOffset, 44);
+  h.set(Buffer.from("RIFF"), 0); h.set(Buffer.from("WAVEfmt "), 8); h.set(Buffer.from("data"), 36);
+  v.setUint32(4, 36 + pcm.length, true); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE / 2, true); v.setUint32(28, RATE, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  v.setUint32(40, pcm.length, true);
+  return join([h, pcm]);
+}
+function join(parts) {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.length; }
+  return all;
+}
+
+const WIDE = /[⺀-鿿가-힯豈-﫿＀-￯]/u; // no spaces between Chinese or Japanese lines
+async function transcribe(c, pcm) {
+  const edge = "herdr-voice-7d1f";
+  const field = (name, value) => Buffer.from(`--${edge}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
+  const r = await fetch(`http://127.0.0.1:${c.port}/inference`, {
+    method: "POST",
+    headers: { "Content-Type": `multipart/form-data; boundary=${edge}` },
+    body: join([
+      field("response_format", "json"), field("temperature", "0"), field("language", c.language), ...(c.prompt ? [field("prompt", c.prompt)] : []),
+      Buffer.from(`--${edge}\r\nContent-Disposition: form-data; name="file"; filename="take.wav"\r\nContent-Type: audio/wav\r\n\r\n`),
+      wav(pcm), Buffer.from(`\r\n--${edge}--\r\n`),
+    ]),
+  });
+  const j = await r.json();
+  if (!r.ok || j.error) throw new Error(`whisper-server: ${j.error || r.status}`);
+  // Lines are Whisper's segments. Bracketed ones are sounds: [BLANK_AUDIO], (music).
+  const lines = (j.text || "").split("\n").map((l) => l.trim()).filter((l) => /[\p{L}\p{N}]/u.test(l) && !/^[[(（【].*[\])）】]$/.test(l));
+  return lines.reduce((t, l) => (t && !(WIDE.test(t.at(-1)) && WIDE.test(l[0])) ? `${t} ${l}` : t + l), "");
+}
+
+// How loud a chunk is, 0..1, for the pill's bars.
+function loudness(chunk) {
+  const v = new DataView(chunk.buffer, chunk.byteOffset, chunk.length);
+  let sum = 0, n = 0;
+  for (let i = 0; i + 1 < chunk.length; i += 8) { const s = v.getInt16(i, true) / 32768; sum += s * s; n++; }
+  return Math.max(0, Math.min(1, (10 * Math.log10(sum / (n || 1) + 1e-9) + 60) / 40));
+}
 
 export default class Voice extends View {
   init(_props, cx) {
-    this.phase = "idle"; // idle | starting | listening | transcribing
-    this.last = 0;
-    this.target = null;
-    this.message = "";
+    this.phase = "idle"; // idle | starting | listening | finishing | done
+    this.keyboard = cx.focus_handle();
     this.levels = new Array(BARS).fill(0);
-    this.held = [];      // keys pressed while finishing, sent once the text is in
-    this.doneAt = 0;
-    this.typing = false;
+    this.last = 0;       // when Space last fired
+    this.fast = 0;       // Spaces in a row that came as fast as key repeat
+    this.keys = [];      // pressed before the text was in
+    this.preview = "";
     if (checking()) return;
     const p = props() || {};
-    // Opening the pill (mod.open, from the palette or the installer) goes in
-    // two steps: a see-through window as big as Herdr's measures it, then the
-    // pill opens at the bottom center of the window, below the prompt.
-    // Drag it anywhere: Herdr remembers the spot, and it reopens on every start.
-    if (p.measure) {
-      this.measurer = true;
-      cx.timer.after(1500, () => this.place(null)); // no size reported: a fallback spot
-      return;
-    }
-    if (p.pill === PILL && !placedThisRun) {
-      placedThisRun = true;
-      run("mod.open", { name: "voice" }); // measure the window again; a new spot replaces this pill
-    }
-    if (p.pill !== PILL) {
+    if (p.measure) { this.measurer = true; cx.timer.after(1500, () => this.place(null)); return; }
+    if (p.pill !== PILL) { // opened by name, or an older pill
       this.launcher = true;
-      closeOverlay(p.overlay); // the launcher, or an older pill (top of the window)
-      if (p.pill) run("mod.open", { name: "voice" });
-      else openOverlay({ mod: "voice", props: { measure: true }, kind: "window", frame: "none", width: 1, height: 1, at: { x: 0, y: 0 } });
+      closeOverlay(p.overlay);
+      openOverlay({ mod: "voice", props: { measure: true }, kind: "window", frame: "none", width: 1, height: 1, at: { x: 0, y: 0 } });
       return;
     }
-    // Load the model now, so the first hold is quick.
-    exec("node", [HELPER, "serve"], { timeout: 60000 }).catch(() => {});
+    if (!placed) { placed = true; run("mod.open", { name: "voice" }); }
+    cx.spawn(async (cx) => {
+      try { await bindSpace(); await startServer(cx, await config()); } // load the model now, so the first take is quick
+      catch (e) { notify({ title: "Voice typing", body: String(e?.message ?? e), level: "warning" }); }
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (this.retired) continue; // a newer pill handles keys
         if (c === "space") this.space(cx);
-        else if (c === "enter") this.enter(cx);
-        else if (c === "stop") this.stop(cx);
+        else if (c === "stop") this.release(cx);
       }
     });
   }
 
+  // A see-through window as big as Herdr's measures it; then the pill opens
+  // at its bottom center. Drag it anywhere: Herdr remembers the spot.
   place(size) {
-    if (this.placed) return;
-    this.placed = true;
+    if (this.placedPill) return;
+    this.placedPill = true;
     const zoom = settings()?.zoom || 1;
-    const w = size ? size.width / zoom : 0, h = size ? size.height / zoom : 0;
-    const at = w > PILL_W + MARGIN && h > PILL_H + MARGIN
-      ? { x: Math.round((w - PILL_W) / 2), y: Math.round(h - PILL_H - MARGIN) }
-      : { x: 400, y: 600 };
-    // The window size is in the key: a new size opens a new pill, and the old one closes itself.
-    const key = `voice-pill-${PILL}-${Math.round(w)}x${Math.round(h)}`;
-    placedThisRun = true;
+    const w = Math.round((size?.width || 1200) / zoom), h = Math.round((size?.height || 700) / zoom);
+    const key = `voice-pill-${PILL}-${w}x${h}`;
+    placed = true;
     setShared("voice.pill", key);
-    openOverlay({ mod: "voice", props: { pill: PILL, key }, kind: "window", frame: "none", key, keep: true, width: PILL_W, height: PILL_H, at });
+    openOverlay({ mod: "voice", props: { pill: PILL, key }, kind: "window", frame: "none", key, keep: true, width: PILL_W, height: PILL_H, at: { x: Math.round((w - PILL_W) / 2 * zoom), y: Math.round((h - PILL_H - MARGIN) * zoom) } }); // (at is in window px, sizes are zoomed)
     closeOverlay(props()?.overlay);
   }
 
-  runFile(name) { return `${home()}/.herdr-voice/run/${name}`; }
-
-  busy() { return this.phase !== "idle" || this.typing; }
-
   space(cx) {
-    const now = Date.now();
-    const gap = now - this.last;
-    this.last = now;
-    if (this.phase === "starting" || this.phase === "listening") { this.spaces = (this.spaces || 0) + 1; return; } // a repeat while held
-    // After a take, repeats still queued from the hold arrive in a burst: drop
-    // them until a real new press (a pause before it) comes.
-    if (this.draining) {
-      this.drained = (this.drained || 0) + 1;
-      if (gap < FAST_GAP) return;
-      this.draining = false;
-    }
-    if (this.phase === "transcribing") { this.held.push("space"); return; }
-    if (this.phase === "idle" && gap < FAST_GAP) {
-      // Second repeat in a row: Space is held. Take back the press and the
-      // first repeat, which were typed as spaces, and start listening.
-      run("terminal.send_key", { keys: "backspace" });
-      run("terminal.send_key", { keys: "backspace" });
-      this.start(cx);
-      return;
-    }
-    run("terminal.send_key", { keys: "space" });
+    const gap = Date.now() - this.last;
+    this.last = Date.now();
+    this.fast = gap < REPEAT ? this.fast + 1 : 0;
+    if (this.phase === "starting" || this.phase === "listening") return; // repeats from before the pill had the keyboard
+    if (this.phase === "finishing") { if (!this.fast) this.keys.push("space"); return; }
+    if (this.fast < 2) { run("terminal.send_key", { keys: "space" }); return; }
+    // Held: take back the two spaces already typed.
+    this.fast = 0;
+    run("terminal.send_key", { keys: "backspace" });
+    run("terminal.send_key", { keys: "backspace" });
+    cx.spawn((cx) => this.take(cx));
   }
 
-  enter(cx) {
-    if (!this.busy()) { run("terminal.send_key", { keys: "enter" }); return; }
-    this.held.push("enter"); // sent after the final text, not before
-    cx.notify();
+  key(e, cx) {
+    cx.stop_propagation();
+    if (this.phase === "starting" || this.phase === "listening") {
+      if (e.key === "space") this.last = Date.now();
+      else if (e.key === "escape") { this.cancelled = true; this.release(cx); }
+      else this.keys.push(e.keystroke);
+    } else if (this.phase === "finishing" && !e.is_held) this.keys.push(e.keystroke);
   }
 
-  start(cx) {
-    this.target = focused()?.terminal ?? null;
-    this.phase = "starting";
-    this.message = "";
-    this.levels.fill(0);
-    this.typed = [];      // code points this take has typed into the pane
-    this.want = null;     // the newest text to show, not typed yet
-    this.waiters = [];
-    this.seq = 0;
-    this.final = false;
-    this.t0 = Date.now();
-    this.log = [];
-    this.spaces = 0;
-    this.drained = 0;
-    this.draining = false;
-    cx.notify();
-
-    // Release detection, the mic's "capturing" signal, the level meter and live drafts.
-    this.watch = cx.timer.every(60, (cx) => {
-      if (this.phase === "starting") {
-        readTextFile(this.runFile("ready")).then((r) => {
-          if (r && this.phase === "starting") { this.phase = "listening"; cx.notify(); }
-        }, () => {});
-      }
-      if (this.phase === "listening") {
-        readTextFile(this.runFile("level")).then((r) => {
-          const l = Number(r);
-          if (r && Number.isFinite(l) && this.phase === "listening") {
-            this.levels.push(l);
-            this.levels.shift();
-            cx.notify();
-          }
-        }, () => {});
-      }
-      if (this.phase === "listening" || this.phase === "transcribing") {
-        readTextFile(this.runFile("partial.json")).then((r) => {
-          if (!r || this.final) return;
-          let d;
-          try { d = JSON.parse(r); } catch { return; }
-          if (d.seq > this.seq) { this.seq = d.seq; this.show(cx, d.text); }
-        }, () => {});
-      }
-      if (this.phase === "starting" || this.phase === "listening") {
-        readTextFile(this.runFile("released")).then((r) => { if (r) this.stop(cx, "key up"); }, () => {});
-      }
-      if ((this.phase === "starting" || this.phase === "listening") && Date.now() - this.last > RELEASE_GAP) {
-        this.stop(cx);
-      }
-    });
-
-    cx.spawn(async (cx) => {
-      let res;
-      try {
-        const r = await exec("node", [HELPER, "record"], { timeout: 330000 });
-        const line = r.stdout.trim().split("\n").pop() || "{}";
-        res = JSON.parse(line);
-        if (r.code !== 0 && !res.error) res.error = r.stderr.trim() || `exit ${r.code}`;
-      } catch (e) {
-        res = { error: String(e?.message ?? e) };
-      }
-      this.final = true;
-      this.watch?.cancel();
-      this.watch = null;
-      if (res.error || typeof res.text !== "string") {
-        // Keep whatever the drafts typed: never erase text because a take failed.
-        this.message = res.error || (res.cancelled ? "Stopped" : "Stopped early");
-        if (res.error) notify({ title: "Voice typing failed", body: res.error, level: "error" });
-      } else if (res.text || this.typed.length) {
-        this.show(cx, res.text || "");
-        this.message = res.text ? (res.text.length > 60 ? res.text.slice(0, 57) + "…" : res.text) : "";
-      } else {
-        this.message = res.silent ? "Heard nothing" : "";
-      }
-      this.note("result", { text: res.text, error: res.error, held: [...this.held], keyUp: res.keyUp, seconds: res.seconds });
-      await this.settled();
-      this.phase = "idle";
-      if (res.text) this.doneAt = Date.now();
-      cx.notify();
-      cx.timer.after(1600, (cx) => cx.notify()); // the green "done" fades
-      // Keys pressed while finishing go in now, after the text, in order.
-      const keys = this.held.splice(0);
-      if (keys.length) {
-        cx.timer.after(80, () => {
-          for (const k of keys) run("terminal.send_key", { keys: k, terminal: this.target ?? undefined });
-        });
-      }
-      cx.timer.after(3000, () => this.note("late spaces", { drained: this.drained }));
-      const snapshot = () => JSON.stringify({ when: new Date().toISOString(), target: this.target, events: this.log }, null, 1);
-      const save = () => readTextFile(LOG).then((prev) => writeTextFile(LOG, snapshot(), prev ?? null)).catch(() => {});
-      save();
-      cx.timer.after(3100, save); // again with the late repeats counted
-      // Put your own clipboard back once the last paste has been read.
-      cx.timer.after(800, () => { exec("node", [HELPER, "restore"]).catch(() => {}); });
-    });
-  }
-
-  stop(cx, why = "repeats stopped") {
+  release(cx) {
     if (this.phase !== "starting" && this.phase !== "listening") return;
-    this.note("released", { why, spaces: this.spaces || 0 });
-    this.draining = true;
-    this.phase = "transcribing";
+    this.phase = "finishing";
+    this.releasedAt = Date.now();
     cx.notify();
-    exec("node", [HELPER, "stop"]).catch(() => {});
   }
 
-  // Make the pane show `text` for this take. Drafts that arrive while one is
-  // being typed replace each other: only the newest is typed next.
-  show(cx, text) {
-    this.want = text;
-    if (this.typing) return;
-    this.typing = true;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.want != null) {
-          const next = this.want;
-          this.want = null;
-          await this.typeText(cx, next);
+  // One take, start to finish.
+  async take(cx) {
+    const target = focused()?.terminal ?? null;
+    const t0 = Date.now(), log = { when: new Date().toISOString() };
+    this.phase = "starting";
+    this.preview = this.error = "";
+    this.keys = [];
+    this.cancelled = false;
+    this.levels.fill(0);
+    this.keyboard.focus();
+    cx.notify();
+    const watch = cx.timer.every(100, (cx) => { if (this.phase !== "finishing" && Date.now() - this.last > LOST) { log.lost = true; this.release(cx); } else cx.notify(); });
+    try {
+      const c = await config();
+      const server = startServer(cx, c);
+      server.catch(() => {});
+      const pcm = await this.record(cx, c, log, server);
+      watch.cancel();
+      log.released = this.releasedAt - t0;
+      log.seconds = pcm.length / RATE;
+      if (!this.cancelled && pcm.length > RATE * 0.4) {
+        fs.writeFile(`${appHome()}/data/voice-last.wav`, wav(pcm)).catch(() => {});
+        await server;
+        const t = Date.now();
+        const text = await transcribe(c, pcm);
+        Object.assign(log, { whisper: Date.now() - t, preview: this.preview, text });
+        if (text) await this.type(cx, target, text);
+      }
+    } catch (e) {
+      log.error = this.error = String(e?.message ?? e);
+      notify({ title: "Voice typing failed", body: this.error, level: "error" });
+    }
+    watch.cancel();
+    if (target) run("pane.focus", { terminal: target }); // the keyboard goes back
+    log.keys = [...this.keys];
+    for (const keys of this.keys.splice(0)) run("terminal.send_key", { keys, terminal: target ?? undefined });
+    log.done = Date.now() - t0;
+    fs.writeFile(`${appHome()}/data/voice-last.json`, JSON.stringify(log, null, 1)).catch(() => {});
+    this.phase = log.text ? "done" : "idle";
+    cx.notify();
+    if (log.text) cx.timer.after(900, (cx) => { if (this.phase === "done") { this.phase = "idle"; cx.notify(); } });
+  }
+
+  // The mic, from now until just after you let go.
+  async record(cx, c, log, server) {
+    const t0 = Date.now();
+    const p = port = port === 48189 ? 48170 : port + 1;
+    let ended = null;
+    exec(c.ffmpeg, ["-hide_banner", "-nostats", "-loglevel", "error", ...await micArgs(c), "-ac", "1", "-ar", "16000",
+      "-f", "s16le", "-flush_packets", "1", `tcp://127.0.0.1:${p}?listen=1`], { timeout: 600000 })
+      .then((r) => { ended = r.stderr.trim().split("\n").pop() || `ffmpeg ended (${r.code})`; }, (e) => { ended = String(e?.message ?? e); });
+    let socket;
+    while (!socket) {
+      if (ended) throw new Error(ended);
+      if (Date.now() - t0 > 8000) throw new Error("the microphone didn't start");
+      try { socket = await net.connect("127.0.0.1", p); } catch { await wait(cx, 30); }
+    }
+    const chunks = [];
+    let size = 0, open = true;
+    const reading = (async () => {
+      for (;;) {
+        const chunk = await socket.read(65536);
+        if (!chunk) break;
+        if (!size) { log.mic = Date.now() - t0; if (this.phase === "starting") this.phase = "listening"; }
+        chunks.push(chunk);
+        size += chunk.length;
+        this.levels.push(loudness(chunk));
+        this.levels.shift();
+      }
+    })().catch(() => {}).then(() => { open = false; });
+    const audio = () => { const all = join(chunks); return all.subarray(0, all.length - (all.length % 2)); };
+
+    cx.spawn(async (cx) => { // the preview
+      await server;
+      while (open && this.phase !== "finishing") {
+        if (size > RATE * 0.8) {
+          const all = audio(), from = Math.max(0, all.length - PREVIEW * RATE);
+          const text = await transcribe(c, all.subarray(from - (from % 2))).catch(() => "");
+          if (text && this.phase === "listening") { this.preview = text; cx.notify(); }
         }
-      } finally {
-        this.typing = false;
-        for (const done of this.waiters.splice(0)) done();
+        await wait(cx, 150);
       }
     });
+
+    while (open && this.phase !== "finishing" && Date.now() - t0 < 590000) await wait(cx, 20);
+    this.release(cx);
+    await wait(cx, Math.max(0, TAIL - (Date.now() - this.releasedAt)));
+    socket.close(); // ffmpeg ends when we hang up
+    await Promise.race([reading, wait(cx, 300)]);
+    if (!size && !this.cancelled && Date.now() - t0 > 2000) throw new Error(ended || "no sound from the microphone");
+    return audio();
   }
 
-  settled() {
-    if (!this.typing && this.want == null) return Promise.resolve();
-    return new Promise((done) => this.waiters.push(done));
-  }
-
-  note(event, data = {}) { this.log?.push({ ms: Date.now() - (this.t0 || 0), event, ...data }); }
-
-  async typeText(cx, text) {
-    const want = Array.from(text);
-    let same = 0;
-    while (same < want.length && same < this.typed.length && want[same] === this.typed[same]) same++;
-    const terminal = this.target ?? undefined;
-    const back = this.typed.length - same;
-    for (let i = 0; i < back; i++) run("terminal.send_key", { keys: "backspace", terminal });
-    this.typed = this.typed.slice(0, same);
-    const add = want.slice(same).join("");
-    if (!add) { this.note("erase", { back }); if (back) await wait(cx, 60); return; }
-    const r = await exec("node", [HELPER, "clip", add]).catch(() => null);
-    if (!r || r.code !== 0) { this.note("clip failed", { add, code: r?.code, err: r?.stderr }); return; }
-    // Paste goes to the focused pane: make it the one you started in.
-    const still = this.target && terminals().some((t) => t.address === this.target || t.id === this.target);
-    if (still && focused()?.terminal !== this.target) run("pane.focus", { terminal: this.target });
+  // Paste the text where you started, then put your clipboard back.
+  async type(cx, target, text) {
+    const mine = cx.read_from_clipboard();
+    cx.write_to_clipboard(text);
+    if (target) run("pane.focus", { terminal: target });
     run("terminal.paste");
-    this.typed = want;
-    // The paste lands a moment later. Wait until the screen shows it before
-    // the next backspace, paste or a waiting Enter, so none of them overtakes it.
-    const end = squash(text).slice(-12);
-    const t = Date.now();
-    let seen = null;
-    for (;;) {
-      const screen = terminal ? screenTail(terminal) : null;
-      if (screen == null) { await wait(cx, 120); seen = "no view"; break; }
-      if (!end || screen.includes(end)) { seen = "yes"; break; }
-      if (Date.now() - t > 1200) { seen = "timeout"; break; }
-      await wait(cx, 30);
-    }
-    this.note("paste", { back, add, seen, waited: Date.now() - t });
+    await wait(cx, 300); // read by now: waiting keys may follow
+    if (mine !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(mine);
   }
 
   render(cx) {
-    const t = theme();
+    const t = theme(), p = this.phase;
     if (this.launcher) return div();
-    const current = shared("voice.pill");
-    if (!this.measurer && props()?.key && current && current !== props().key) {
+    if (this.measurer) return div().id("measure").size_full().on_size_change((size) => { if (size?.width > 0) this.place(size); });
+    if (props()?.key && shared("voice.pill") && shared("voice.pill") !== props().key) {
       if (!this.retired) { this.retired = true; closeOverlay(props().overlay); } // a newer pill took over
       return div();
     }
-    if (this.measurer) return div().id("measure").size_full().on_size_change((size, _cx) => { if (size?.width > 0) this.place(size); });
-    const p = this.phase;
-    const dot = (color) => div().w(8).h(8).rounded(4).bg(color);
+    const root = div().id("voice").size_full().track_focus(this.keyboard)
+      .on_key_down((e, cx) => this.key(e, cx))
+      .on_key_up((e, cx) => { if (e.key === "space") this.release(cx); });
+    if (p === "idle") return root; // nothing shows
+
+    const dot = (color, period) => div().w(8).h(8).rounded(4).flex_none().bg(color).loop("opacity", { from: 0.3, to: 1, period });
     const label = (text, color = t.foreground) => div().flex_1().truncate().text_color(color).child(text);
-    // A tint over the whole pill: it breathes while the mic is on.
-    const tint = (color, from, to, period) => {
-      const el = div().absolute().inset_0().rounded(PILL_H / 2).bg(color);
-      return from === to ? el.opacity(from) : el.loop("opacity", { from, to, period });
-    };
-    const meter = () => h_flex().h(18).gap(2).items_center().children(this.levels.map((l, i) =>
-      div().id(`bar-${i}`).w(3).rounded(1).bg(RED).h(3 + Math.round(l * 15)).transition("height", { duration: 70 })));
-    const waiting = this.held.includes("enter") ? " · Enter waits" : "";
-    let layer, row;
-    if (p === "starting") {
-      layer = tint(AMBER, 0.08, 0.3, 500);
-      row = [dot(AMBER).loop("opacity", { from: 0.3, to: 1, period: 500 }), label("Starting mic… keep holding")];
-    } else if (p === "listening") {
-      layer = tint(RED, 0.06, 0.24, 1100);
-      row = [dot(RED).loop("opacity", { from: 0.35, to: 1, period: 900 }), meter(), label("Listening · release to finish")];
-    } else if (p === "transcribing" || this.typing) {
-      layer = tint(t.accent, 0.12, 0.12);
-      row = [div().text_color(t.accent).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80), label(`Finishing…${waiting}`)];
-    } else if (Date.now() - this.doneAt < 1500) {
-      layer = tint(GREEN, 0.25, 0.25).transition("opacity", { duration: 400 });
-      row = [div().text_color(GREEN).child("✓"), label(this.message || "Done")];
-    } else {
-      return div().id("voice").size_full(); // idle: nothing shows
-    }
-    // No frame from Herdr (it would show when idle too): the pill draws its own.
-    return div().id("voice").relative().size_full().overflow_hidden()
-      .rounded(PILL_H / 2).bg(t.popover).border(1).border_color(t.border)
-      .when(layer != null, (el) => el.child(layer))
-      .child(h_flex().id("voice-row").relative().size_full().px(10).gap(8).items_center().text_size(12).children(row));
+    // The end of the preview: what you just said.
+    const end = this.preview.length > 52 ? `…${this.preview.slice(-52)}` : this.preview;
+    const [tint, from, to, period, row] = {
+      starting: [AMBER, 0.08, 0.3, 500, () => [dot(AMBER, 500), label("Starting mic… keep holding")]],
+      listening: [RED, 0.06, 0.24, 1100, () => [dot(RED, 900),
+        h_flex().h(18).gap(2).items_center().flex_none().children(this.levels.map((l, i) =>
+          div().id(`bar-${i}`).w(3).rounded(1).bg(RED).h(3 + Math.round(l * 15)).transition("height", { duration: 90 }))),
+        label(end || "Listening · let go to finish", end ? t.foreground : t.muted)]],
+      finishing: [t.accent, 0.1, 0.2, 700, () => [div().flex_none().text_color(t.accent).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80),
+        label(this.keys.includes("enter") ? "Finishing… then Enter" : "Finishing…")]],
+      done: [GREEN, 0.2, 0.25, 900, () => [div().flex_none().text_color(GREEN).child("✓"), label("Typed")]],
+    }[p];
+    return root.relative().overflow_hidden().rounded(PILL_H / 2).bg(t.popover).border(1).border_color(t.border)
+      .child(div().absolute().inset_0().rounded(PILL_H / 2).bg(tint).loop("opacity", { from, to, period }))
+      .child(h_flex().id("voice-row").relative().size_full().px(12).gap(8).items_center().text_size(12).children(row()));
   }
 }
