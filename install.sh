@@ -75,7 +75,7 @@ done
 "$HERDR" status 2>/dev/null | grep -q '"voice"' || die "The mic window didn't open; Space was left alone. Try: $HERDR check $APP_HOME/mods/voice"
 
 # ---- hold Space to talk: "space": "voice.space" in keys.json's terminal section
-say "Binding Space in terminals"
+say "Binding Space and Enter in terminals"
 KEYS="$APP_HOME/keys.json" BACKUP="$BASE/keys.json.before-voice" node -e '
 const fs = require("fs");
 const f = process.env.KEYS;
@@ -85,10 +85,15 @@ if (fs.existsSync(f)) {
   if (!fs.existsSync(process.env.BACKUP)) fs.copyFileSync(f, process.env.BACKUP);
 }
 k.terminal = k.terminal || {};
-const cur = k.terminal.space;
-if (cur === "voice.space") { console.log("    already bound"); process.exit(0); }
-if (cur) { console.error(`    Space is already bound to "${cur}"; left as is. Bind it to "voice.space" yourself.`); process.exit(0); }
-k.terminal.space = "voice.space";
+let changed = false;
+for (const [key, action] of [["space", "voice.space"], ["enter", "voice.enter"]]) {
+  const cur = k.terminal[key];
+  if (cur === action) continue;
+  if (cur) { console.error(`    ${key} is already bound to "${cur}"; left as is. Bind it to "${action}" yourself.`); continue; }
+  k.terminal[key] = action;
+  changed = true;
+}
+if (!changed) { console.log("    already bound"); process.exit(0); }
 fs.writeFileSync(f, JSON.stringify(k, null, 2) + "\n");
 '
 sleep 1

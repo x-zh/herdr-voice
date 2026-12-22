@@ -4,14 +4,16 @@
 // voice.mjs), then typed into the focused pane, so it works for Claude Code
 // running on another machine.
 //
-// keys.json sends Space in terminals here ("space": "voice.space"). A tap is
-// passed straight on. A hold is told apart by the OS's key repeat, like
-// Claude Code's /voice: the first repeat arrives after the repeat delay, then
-// repeats come every ~30 ms. When they stop, the key was released.
+// keys.json sends Space and Enter in terminals here ("space": "voice.space",
+// "enter": "voice.enter"). A tap of Space is passed straight on. A hold is
+// told apart by the OS's key repeat, like Claude Code's /voice: the first
+// repeat arrives after the repeat delay, then repeats come every ~30 ms. When
+// they stop, the key was released. Enter (and Space) pressed while a take is
+// still being finished wait until its text is typed, then go through.
 //
-// Live text: the helper re-transcribes everything said so far and writes it to
-// run/partial.json. The mod keeps what it typed, and for each new draft takes
-// back only the changed end (Backspace) and pastes the new end.
+// Live text: the helper writes the text so far to run/partial.json; finished
+// parts of it never change. The mod keeps what it typed, and for each new
+// draft takes back only the changed end (Backspace) and pastes the new end.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
@@ -20,6 +22,8 @@ import { exec, run, focused, theme, nextCommand, notify, appHome, home, readText
 const FAST_GAP = 150;    // ms between key repeats (taps are never this close)
 const RELEASE_GAP = 350; // ms without a repeat: released
 const HELPER = `${appHome()}/mods/voice/voice.mjs`;
+const BARS = 14;         // the level meter's history
+const RED = "#e5484d", AMBER = "#f5a524", GREEN = "#30a46c";
 
 export default class Voice extends View {
   init(_props, cx) {
@@ -27,6 +31,10 @@ export default class Voice extends View {
     this.last = 0;
     this.target = null;
     this.message = "";
+    this.levels = new Array(BARS).fill(0);
+    this.held = [];      // keys pressed while finishing, sent once the text is in
+    this.doneAt = 0;
+    this.typing = false;
     if (checking()) return;
     // Opened from the palette or keys (mod.open): open the small floating
     // window that does the listening, and close this launcher. The window
@@ -43,6 +51,7 @@ export default class Voice extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "space") this.space(cx);
+        else if (c === "enter") this.enter(cx);
         else if (c === "stop") this.stop(cx);
       }
     });
@@ -50,11 +59,14 @@ export default class Voice extends View {
 
   runFile(name) { return `${home()}/.herdr-voice/run/${name}`; }
 
+  busy() { return this.phase !== "idle" || this.typing; }
+
   space(cx) {
     const now = Date.now();
     const gap = now - this.last;
     this.last = now;
     if (this.phase === "starting" || this.phase === "listening") return; // a repeat while held
+    if (this.phase === "transcribing") { this.held.push("space"); return; }
     if (this.phase === "idle" && gap < FAST_GAP) {
       // Second repeat in a row: Space is held. Take back the press and the
       // first repeat, which were typed as spaces, and start listening.
@@ -66,23 +78,39 @@ export default class Voice extends View {
     run("terminal.send_key", { keys: "space" });
   }
 
+  enter(cx) {
+    if (!this.busy()) { run("terminal.send_key", { keys: "enter" }); return; }
+    this.held.push("enter"); // sent after the final text, not before
+    cx.notify();
+  }
+
   start(cx) {
     this.target = focused()?.terminal ?? null;
     this.phase = "starting";
     this.message = "";
+    this.levels.fill(0);
     this.typed = [];      // code points this take has typed into the pane
     this.want = null;     // the newest text to show, not typed yet
-    this.typing = false;
     this.waiters = [];
     this.seq = 0;
     this.final = false;
     cx.notify();
 
-    // Release detection, the mic's "capturing" signal, and live drafts.
+    // Release detection, the mic's "capturing" signal, the level meter and live drafts.
     this.watch = cx.timer.every(60, (cx) => {
       if (this.phase === "starting") {
         readTextFile(this.runFile("ready")).then((r) => {
           if (r && this.phase === "starting") { this.phase = "listening"; cx.notify(); }
+        }, () => {});
+      }
+      if (this.phase === "listening") {
+        readTextFile(this.runFile("level")).then((r) => {
+          const l = Number(r);
+          if (r && Number.isFinite(l) && this.phase === "listening") {
+            this.levels.push(l);
+            this.levels.shift();
+            cx.notify();
+          }
         }, () => {});
       }
       if (this.phase === "listening" || this.phase === "transcribing") {
@@ -122,7 +150,16 @@ export default class Voice extends View {
       }
       await this.settled();
       this.phase = "idle";
+      if (res.text) this.doneAt = Date.now();
       cx.notify();
+      cx.timer.after(1600, (cx) => cx.notify()); // the green "done" fades
+      // Keys pressed while finishing go in now, after the text, in order.
+      const keys = this.held.splice(0);
+      if (keys.length) {
+        cx.timer.after(80, () => {
+          for (const k of keys) run("terminal.send_key", { keys: k, terminal: this.target ?? undefined });
+        });
+      }
       // Put your own clipboard back once the last paste has been read.
       cx.timer.after(800, () => { exec("node", [HELPER, "restore"]).catch(() => {}); });
     });
@@ -183,16 +220,34 @@ export default class Voice extends View {
     if (this.launcher) return div();
     const p = this.phase;
     const dot = (color) => div().w(8).h(8).rounded(4).bg(color);
-    let row;
+    const label = (text, color = t.foreground) => div().flex_1().truncate().text_color(color).child(text);
+    // A tint over the whole pill: it breathes while the mic is on.
+    const tint = (color, from, to, period) => {
+      const el = div().absolute().inset_0().bg(color);
+      return from === to ? el.opacity(from) : el.loop("opacity", { from, to, period });
+    };
+    const meter = () => h_flex().h(18).gap(2).items_center().children(this.levels.map((l, i) =>
+      div().id(`bar-${i}`).w(3).rounded(1).bg(RED).h(3 + Math.round(l * 15)).transition("height", { duration: 70 })));
+    const waiting = this.held.includes("enter") ? " · Enter waits" : "";
+    let layer, row;
     if (p === "starting") {
-      row = [dot(t.blocked).loop("opacity", { from: 0.3, to: 1, period: 600 }), div().text_color(t.foreground).child("Starting mic… keep holding Space")];
+      layer = tint(AMBER, 0.08, 0.3, 500);
+      row = [dot(AMBER).loop("opacity", { from: 0.3, to: 1, period: 500 }), label("Starting mic… keep holding")];
     } else if (p === "listening") {
-      row = [dot("#e5484d").loop("opacity", { from: 0.35, to: 1, period: 900 }), div().text_color(t.foreground).child("Listening… release Space to finish")];
-    } else if (p === "transcribing") {
-      row = [div().text_color(t.accent).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90), div().text_color(t.muted).child("Finishing…")];
+      layer = tint(RED, 0.06, 0.24, 1100);
+      row = [dot(RED).loop("opacity", { from: 0.35, to: 1, period: 900 }), meter(), label("Listening · release to finish")];
+    } else if (p === "transcribing" || this.typing) {
+      layer = tint(t.accent, 0.12, 0.12);
+      row = [div().text_color(t.accent).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80), label(`Finishing…${waiting}`)];
+    } else if (Date.now() - this.doneAt < 1500) {
+      layer = tint(GREEN, 0.25, 0.25).transition("opacity", { duration: 400 });
+      row = [div().text_color(GREEN).child("✓"), label(this.message || "Done")];
     } else {
-      row = [dot(t.dim), div().text_color(t.dim).truncate().child(this.message ? this.message : "Hold Space to talk")];
+      layer = null;
+      row = [dot(t.dim), label(this.message ? this.message : "Hold Space to talk", t.dim)];
     }
-    return h_flex().id("voice").size_full().px(10).gap(8).items_center().text_size(12).children(row);
+    return div().id("voice").relative().size_full().overflow_hidden()
+      .when(layer != null, (el) => el.child(layer))
+      .child(h_flex().id("voice-row").relative().size_full().px(10).gap(8).items_center().text_size(12).children(row));
   }
 }

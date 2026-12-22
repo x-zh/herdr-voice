@@ -4,7 +4,8 @@
 // Same file on Windows, macOS and Linux.
 //
 //   node voice.mjs record     record until `stop`/`cancel`; while recording, writes the
-//                             text so far to run/partial.json ({seq, text}); at the end
+//                             text so far to run/partial.json ({seq, text}) and the mic
+//                             level (0..1) to run/level; at the end
 //                             prints {"text": ...} | {"cancelled": true} | {"error": ...}
 //   node voice.mjs stop       finish the recording (final transcript)
 //   node voice.mjs cancel     drop the recording
@@ -16,7 +17,7 @@
 //
 // Optional settings: ~/.herdr-voice/config.json
 //   { "ffmpeg", "whisper", "server", "model", "language": "auto", "input", "threshold",
-//     "prompt", "port": 8178, "every": 600 }
+//     "prompt", "port": 8178, "every": 400 }
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -35,6 +36,7 @@ const CANCEL = path.join(RUN, "cancel");
 const READY = path.join(RUN, "ready");
 const PID = path.join(RUN, "pid");
 const SAVED_CLIP = path.join(RUN, "clipboard.txt");
+const LEVEL = path.join(RUN, "level");
 const SERVER_LOG = path.join(RUN, "server.log");
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
@@ -123,6 +125,7 @@ function inputArgs(ffmpeg) {
   return ["-f", "pulse", "-i", cfg.input || "default"];
 }
 
+const debug = (m) => { if (process.env.HERDR_VOICE_DEBUG) process.stderr.write(m + "\n"); };
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const rm = (p) => { try { fs.unlinkSync(p); } catch {} };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -231,18 +234,20 @@ async function ensureServer(waitMs = 20000) {
   return false;
 }
 
-async function inferServer(pcm) {
+// Whisper's segments for a piece of audio: [{start, end, text}] (seconds).
+async function inferSegments(pcm, signal) {
   const form = new FormData();
   form.append("file", new Blob([wavOf(pcm)], { type: "audio/wav" }), "take.wav");
-  form.append("response_format", "json");
+  form.append("response_format", "verbose_json");
   form.append("temperature", "0");
   form.append("language", cfg.language || "auto");
   if (cfg.prompt) form.append("prompt", cfg.prompt);
-  const r = await fetch(URL_BASE + "/inference", { method: "POST", body: form, signal: AbortSignal.timeout(30000) });
+  const r = await fetch(URL_BASE + "/inference", { method: "POST", body: form, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) });
   if (!r.ok) throw new Error(`whisper-server: HTTP ${r.status}`);
   const j = await r.json();
   if (j.error) throw new Error(`whisper-server: ${j.error}`);
-  return clean(j.text || "");
+  const segs = Array.isArray(j.segments) ? j.segments : [{ start: 0, end: 0, text: j.text || "" }];
+  return segs.map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: clean(s.text || "") })).filter((s) => s.text);
 }
 
 function inferCli(file) {
@@ -254,7 +259,48 @@ function inferCli(file) {
   return clean(r.stdout);
 }
 
+// Pieces of text in a row: a space between them, except between Chinese,
+// Japanese or Korean characters.
+const WIDE = /[⺀-鿿가-힯豈-﫿＀-￯　-〿]/u;
+// A piece that starts mid-sentence keeps a lower-case first word ("fix, and"),
+// unless it is "I", a name in capitals or the like.
+const midSentence = (a, b) => !/[.!?。！？]["”’)]?$/u.test(a) && /^[A-Z][a-z]+\b/.test(b) && !/^I\b/.test(b) ? b[0].toLowerCase() + b.slice(1) : b;
+// Where a piece was cut, Whisper may hear the boundary word twice ("before you you commit").
+const word = (w) => (w || "").toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
+function dropRepeat(a, b) {
+  const last = word(a.split(" ").pop()), [first, ...rest] = b.split(" ");
+  return last && rest.length && word(first) === last ? rest.join(" ") : b;
+}
+const joinText = (a, b) => {
+  if (!a || !b) return a || b;
+  if (WIDE.test(a.at(-1)) && WIDE.test(b[0])) return a + b;
+  return `${a} ${midSentence(a, dropRepeat(a, b))}`;
+};
+const joinSegs = (segs) => segs.reduce((t, s) => joinText(t, s.text), "");
+
+// The person's clipboard, read without blocking (we borrow it to paste).
+function saveClipboard() {
+  if (fs.existsSync(SAVED_CLIP)) return Promise.resolve();
+  return new Promise((done) => {
+    const [cmd, args] = IS_WIN
+      ? ["powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $t = Get-Clipboard -Raw; if ($t) { [Console]::Out.Write($t) }"]]
+      : IS_MAC ? ["pbpaste", []] : ["xclip", ["-o", "-selection", "clipboard"]];
+    let text = "";
+    let p;
+    try { p = spawn(cmd, args, { windowsHide: true, env: { ...process.env, LANG: "en_US.UTF-8" } }); } catch { return done(); }
+    p.stdout.setEncoding("utf8");
+    p.stdout.on("data", (d) => { text += d; });
+    p.on("error", () => done());
+    p.on("close", (code) => { if (code === 0 && !fs.existsSync(SAVED_CLIP)) fs.writeFileSync(SAVED_CLIP, text); done(); });
+  });
+}
+
 // ---- commands ----
+// Live transcription. Audio streams into memory. The text is built from
+// pieces: once you pause (or a long stretch has several Whisper segments),
+// the finished part is locked in and never transcribed again, so each new
+// draft only covers the last few seconds, however long you talk, and the
+// words already typed stay put.
 async function record() {
   const ffmpeg = findFfmpeg(), model = findModel();
   const missing = [!ffmpeg && "ffmpeg", !findServer() && !findWhisper() && "whisper-cli", !model && "a model in ~/.herdr-voice/models"].filter(Boolean);
@@ -262,67 +308,145 @@ async function record() {
 
   // One recording at a time: end an older one.
   try { process.kill(Number(fs.readFileSync(PID, "utf8")), "SIGTERM"); } catch {}
-  for (const f of [STOP, CANCEL, READY, PCM, WAV, PARTIAL]) rm(f);
+  for (const f of [STOP, CANCEL, READY, PCM, WAV, PARTIAL, LEVEL]) rm(f);
   fs.writeFileSync(PID, String(process.pid));
 
   const serverReady = ensureServer(); // starts it in parallel with the mic if needed
+  const clipSaved = saveClipboard();   // also while the mic starts
 
-  const ff = spawn(ffmpeg, ["-hide_banner", "-nostats", "-loglevel", "error", "-y", ...inputArgs(ffmpeg),
-    "-ac", "1", "-ar", String(RATE), "-t", "300", "-f", "s16le", "-flush_packets", "1", "-progress", "pipe:1", PCM],
+  const ff = spawn(ffmpeg, ["-hide_banner", "-nostats", "-loglevel", "error", ...inputArgs(ffmpeg),
+    "-ac", "1", "-ar", String(RATE), "-t", "300", "-f", "s16le", "-flush_packets", "1", "pipe:1"],
     { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   let err = "";
   ff.stderr.on("data", (d) => { err += d; });
-  ff.stdout.once("data", () => fs.writeFileSync(READY, "1")); // first progress report: capturing
+  const chunks = [];
+  let total = 0;
+  ff.stdout.on("data", (d) => {
+    if (!total) fs.writeFileSync(READY, "1"); // the first audio: capturing
+    chunks.push(d);
+    total += d.length;
+  });
   let done = false;
   const exited = new Promise((r) => ff.on("close", () => { done = true; r(); }));
-
-  // Live drafts: transcribe everything so far, again and again.
-  let seq = 0, busy = false, lastLen = 0, live = false;
-  const every = cfg.every || 600;
-  let nextAt = Date.now() + every;
-  const readPcm = () => { try { return fs.readFileSync(PCM); } catch { return Buffer.alloc(0); } };
-  const draft = async () => {
-    busy = true;
-    try {
-      const pcm = readPcm();
-      const usable = pcm.subarray(0, pcm.length - (pcm.length % 2));
-      if (usable.length - lastLen >= RATE * 2 * 0.3 && usable.length >= RATE * 2 * 0.8 && hasSpeechPcm(usable)) {
-        lastLen = usable.length;
-        if (live || (live = await serverUp())) {
-          const text = await inferServer(usable);
-          const tmp = PARTIAL + ".tmp";
-          fs.writeFileSync(tmp, JSON.stringify({ seq: ++seq, text }));
-          fs.renameSync(tmp, PARTIAL);
-        }
-      }
-    } catch {} finally { busy = false; nextAt = Date.now() + every; }
+  const audio = () => {
+    if (chunks.length > 1) { const b = Buffer.concat(chunks); chunks.length = 0; chunks.push(b); }
+    const b = chunks[0] || Buffer.alloc(0);
+    return b.subarray(0, b.length - (b.length % 2));
   };
 
-  let cancelled = false;
+  // Loudness of every 30 ms frame so far, and the bar speech must clear:
+  // 3x the quietest fifth of the take, at least config "threshold".
+  const F = 480, FB = F * 2, BPS = RATE * 2;
+  const rms = [];
+  const measure = (pcm) => {
+    for (let i = rms.length * FB; i + FB <= pcm.length; i += FB) {
+      let s = 0;
+      for (let j = 0; j < F; j++) { const v = pcm.readInt16LE(i + j * 2) / 32768; s += v * v; }
+      rms.push(Math.sqrt(s / F));
+    }
+  };
+  const bar = () => {
+    const xs = rms.slice(3); // skip the mic's opening click
+    if (xs.length < 8) return Infinity;
+    const floor = [...xs].sort((a, b) => a - b)[Math.floor(xs.length * 0.2)];
+    return Math.max(cfg.threshold ?? 0.004, floor * 3);
+  };
+  const speechIn = (from, to, b) => rms.slice(Math.max(3, Math.floor(from / FB)), Math.floor(to / FB)).filter((r) => r > b).length >= 8;
+  const quietTail = (b) => { let n = 0; for (let i = rms.length - 1; i >= 0 && rms[i] <= b; i--) n++; return n * F / RATE; };
+
+  let committed = "";   // locked-in text
+  let offset = 0;       // audio bytes it covers
+  let tail = "";        // the latest draft of what came after
+  let seq = 0, busy = false, lastLen = 0;
+  const every = cfg.every ?? 200; // ms of rest between drafts
+  let nextAt = Date.now() + every;
+  const publish = async () => {
+    await clipSaved; // drafts get pasted: the clipboard must be saved first
+    const tmp = PARTIAL + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ seq: ++seq, text: joinText(committed, tail) }));
+    fs.renameSync(tmp, PARTIAL);
+  };
+
+  // Transcribe the audio after `offset`; lock in what's finished.
+  const step = async (final) => {
+    const pcm = audio();
+    measure(pcm);
+    const b = bar();
+    const win = pcm.subarray(offset);
+    if (!final && (win.length < BPS * 0.5 || pcm.length - lastLen < BPS * 0.2)) return;
+    lastLen = pcm.length;
+    if (!speechIn(offset, pcm.length, b)) {
+      // Only quiet since the last piece: drop it so pieces stay short.
+      if (win.length > BPS * 2) offset = pcm.length - (BPS * 0.5);
+      return;
+    }
+    const t = Date.now();
+    // (No prompt with the text so far: it makes Whisper repeat it.)
+    const segs = await inferSegments(win, final ? undefined : (aborter = new AbortController()).signal);
+    debug(`${final ? "final" : "draft"} ${(win.length / BPS).toFixed(1)}s audio -> ${Date.now() - t} ms, ${segs.length} segments`);
+    const quiet = quietTail(b);
+    const secs = win.length / BPS;
+    if (final || (quiet >= 0.6 && secs - quiet > 0.3) || secs > 20) {
+      // A pause (or the end): all of it is finished.
+      committed = joinText(committed, joinSegs(segs));
+      tail = "";
+      offset = pcm.length;
+    } else if (secs > 6 && segs.length >= 2) {
+      // Talking on: lock in all but the last segment, which may still change.
+      const last = segs[segs.length - 1];
+      committed = joinText(committed, joinSegs(segs.slice(0, -1)));
+      tail = last.text;
+      offset += Math.floor(last.start * RATE) * 2;
+    } else {
+      tail = joinSegs(segs);
+    }
+    if (!final) await publish();
+  };
+
+  let live = false, aborter = null;
+  const draft = async () => {
+    busy = true;
+    try { if (live || (live = await serverUp())) await step(false); }
+    catch {} finally { busy = false; nextAt = Date.now() + every; }
+  };
+
+  let cancelled = false, levelAt = 0;
   const started = Date.now();
   for (;;) {
     if (fs.existsSync(CANCEL)) { cancelled = true; break; }
     if (fs.existsSync(STOP) || done) break;
     if (Date.now() - started > 310_000) break;
+    if (Date.now() - levelAt >= 80 && total) {
+      // The mic's level for the pill: the last 90 ms, 0..1 on a -55..-15 dB scale.
+      levelAt = Date.now();
+      const pcm = audio();
+      measure(pcm);
+      const last = rms.slice(-3);
+      const r = last.length ? Math.max(...last) : 0;
+      const db = 20 * Math.log10(r + 1e-9);
+      try { fs.writeFileSync(LEVEL, String(Math.max(0, Math.min(1, (db + 55) / 40)).toFixed(2))); } catch {}
+    }
     if (!busy && Date.now() >= nextAt) draft();
-    await sleep(30);
+    await sleep(20);
   }
   if (!done) { try { ff.stdin.write("q"); ff.stdin.end(); } catch {} }
   const timer = setTimeout(() => ff.kill(), 3000);
   await exited;
   clearTimeout(timer);
-  while (busy) await sleep(20);
-  for (const f of [STOP, CANCEL, READY, PID]) rm(f);
+  aborter?.abort(); // the final pass replaces the draft in progress
+  while (busy) await sleep(10);
+  for (const f of [STOP, CANCEL, READY, PID, LEVEL]) rm(f);
 
   if (cancelled) return out({ cancelled: true });
-  const pcm = readPcm();
-  if (pcm.length < RATE * 2 * 0.3) return out(err.trim() ? { error: err.trim().split("\n").pop() } : { text: "" });
-  fs.writeFileSync(WAV, wavOf(pcm.subarray(0, pcm.length - (pcm.length % 2))));
-  if (!hasSpeechPcm(pcm)) return out({ text: "", silent: true });
-  let text;
-  if (await serverReady) text = await inferServer(pcm.subarray(0, pcm.length - (pcm.length % 2)));
-  else text = inferCli(WAV);
-  out({ text, seconds: (Date.now() - started) / 1000 });
+  const pcm = audio();
+  fs.writeFileSync(PCM, pcm);
+  if (pcm.length < BPS * 0.3) return out(err.trim() ? { error: err.trim().split("\n").pop() } : { text: "" });
+  fs.writeFileSync(WAV, wavOf(pcm));
+  measure(pcm);
+  if (!committed && !speechIn(0, pcm.length, bar())) return out({ text: "", silent: true });
+  if (await serverReady) await step(true);
+  else committed = inferCli(WAV);
+  out({ text: committed, seconds: (Date.now() - started) / 1000 });
 }
 
 function restore() {
