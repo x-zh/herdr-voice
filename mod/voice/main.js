@@ -112,7 +112,14 @@ export default class Voice extends View {
     const now = Date.now();
     const gap = now - this.last;
     this.last = now;
-    if (this.phase === "starting" || this.phase === "listening") return; // a repeat while held
+    if (this.phase === "starting" || this.phase === "listening") { this.spaces = (this.spaces || 0) + 1; return; } // a repeat while held
+    // After a take, repeats still queued from the hold arrive in a burst: drop
+    // them until a real new press (a pause before it) comes.
+    if (this.draining) {
+      this.drained = (this.drained || 0) + 1;
+      if (gap < FAST_GAP) return;
+      this.draining = false;
+    }
     if (this.phase === "transcribing") { this.held.push("space"); return; }
     if (this.phase === "idle" && gap < FAST_GAP) {
       // Second repeat in a row: Space is held. Take back the press and the
@@ -143,6 +150,9 @@ export default class Voice extends View {
     this.final = false;
     this.t0 = Date.now();
     this.log = [];
+    this.spaces = 0;
+    this.drained = 0;
+    this.draining = false;
     cx.notify();
 
     // Release detection, the mic's "capturing" signal, the level meter and live drafts.
@@ -169,6 +179,9 @@ export default class Voice extends View {
           try { d = JSON.parse(r); } catch { return; }
           if (d.seq > this.seq) { this.seq = d.seq; this.show(cx, d.text); }
         }, () => {});
+      }
+      if (this.phase === "starting" || this.phase === "listening") {
+        readTextFile(this.runFile("released")).then((r) => { if (r) this.stop(cx, "key up"); }, () => {});
       }
       if ((this.phase === "starting" || this.phase === "listening") && Date.now() - this.last > RELEASE_GAP) {
         this.stop(cx);
@@ -198,7 +211,7 @@ export default class Voice extends View {
       } else {
         this.message = res.silent ? "Heard nothing" : "";
       }
-      this.note("result", { text: res.text, error: res.error, held: [...this.held] });
+      this.note("result", { text: res.text, error: res.error, held: [...this.held], keyUp: res.keyUp, seconds: res.seconds });
       await this.settled();
       this.phase = "idle";
       if (res.text) this.doneAt = Date.now();
@@ -211,15 +224,20 @@ export default class Voice extends View {
           for (const k of keys) run("terminal.send_key", { keys: k, terminal: this.target ?? undefined });
         });
       }
-      const snapshot = JSON.stringify({ when: new Date().toISOString(), target: this.target, events: this.log }, null, 1);
-      readTextFile(LOG).then((prev) => writeTextFile(LOG, snapshot, prev ?? null)).catch(() => {});
+      cx.timer.after(3000, () => this.note("late spaces", { drained: this.drained }));
+      const snapshot = () => JSON.stringify({ when: new Date().toISOString(), target: this.target, events: this.log }, null, 1);
+      const save = () => readTextFile(LOG).then((prev) => writeTextFile(LOG, snapshot(), prev ?? null)).catch(() => {});
+      save();
+      cx.timer.after(3100, save); // again with the late repeats counted
       // Put your own clipboard back once the last paste has been read.
       cx.timer.after(800, () => { exec("node", [HELPER, "restore"]).catch(() => {}); });
     });
   }
 
-  stop(cx) {
+  stop(cx, why = "repeats stopped") {
     if (this.phase !== "starting" && this.phase !== "listening") return;
+    this.note("released", { why, spaces: this.spaces || 0 });
+    this.draining = true;
     this.phase = "transcribing";
     cx.notify();
     exec("node", [HELPER, "stop"]).catch(() => {});
@@ -298,7 +316,7 @@ export default class Voice extends View {
     const label = (text, color = t.foreground) => div().flex_1().truncate().text_color(color).child(text);
     // A tint over the whole pill: it breathes while the mic is on.
     const tint = (color, from, to, period) => {
-      const el = div().absolute().inset_0().bg(color);
+      const el = div().absolute().inset_0().rounded(PILL_H / 2).bg(color);
       return from === to ? el.opacity(from) : el.loop("opacity", { from, to, period });
     };
     const meter = () => h_flex().h(18).gap(2).items_center().children(this.levels.map((l, i) =>

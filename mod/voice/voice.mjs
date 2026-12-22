@@ -37,6 +37,7 @@ const READY = path.join(RUN, "ready");
 const PID = path.join(RUN, "pid");
 const SAVED_CLIP = path.join(RUN, "clipboard.txt");
 const LEVEL = path.join(RUN, "level");
+const RELEASED = path.join(RUN, "released");
 const SERVER_LOG = path.join(RUN, "server.log");
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
@@ -295,6 +296,28 @@ function saveClipboard() {
   });
 }
 
+// Windows: watch the Space key itself. Herdr hands the mod key repeats one at
+// a time, and in a long take they can queue up, so the mod alone may hear the
+// release late. This ends the take the moment Space is really up.
+function watchSpaceKey(onUp) {
+  if (!IS_WIN || process.env.HERDR_VOICE_TEST_INPUT) return null;
+  const script = [
+    "Add-Type -Namespace HerdrVoice -Name Keys -MemberDefinition '[DllImport(\"user32.dll\")] public static extern short GetAsyncKeyState(int key);'",
+    "$up = 0",
+    "while ($true) {",
+    "  if (([HerdrVoice.Keys]::GetAsyncKeyState(0x20) -band 0x8000) -eq 0) { $up++ } else { $up = 0 }",
+    "  if ($up -ge 2) { [Console]::Out.WriteLine('up'); break }",
+    "  Start-Sleep -Milliseconds 25",
+    "}",
+  ].join("\n");
+  let p;
+  try { p = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }); }
+  catch { return null; }
+  p.stdout.on("data", (d) => { if (String(d).includes("up")) onUp(); });
+  p.on("error", () => {});
+  return p;
+}
+
 // ---- commands ----
 // Live transcription. Audio streams into memory. The text is built from
 // pieces: once you pause (or a long stretch has several Whisper segments),
@@ -308,11 +331,16 @@ async function record() {
 
   // One recording at a time: end an older one.
   try { process.kill(Number(fs.readFileSync(PID, "utf8")), "SIGTERM"); } catch {}
-  for (const f of [STOP, CANCEL, READY, PCM, WAV, PARTIAL, LEVEL]) rm(f);
+  for (const f of [STOP, CANCEL, READY, PCM, WAV, PARTIAL, LEVEL, RELEASED]) rm(f);
   fs.writeFileSync(PID, String(process.pid));
 
   const serverReady = ensureServer(); // starts it in parallel with the mic if needed
   const clipSaved = saveClipboard();   // also while the mic starts
+  let releasedAt = 0;
+  const keyWatch = watchSpaceKey(() => {
+    releasedAt = Date.now();
+    try { fs.writeFileSync(RELEASED, "1"); fs.writeFileSync(STOP, "1"); } catch {}
+  });
 
   const ff = spawn(ffmpeg, ["-hide_banner", "-nostats", "-loglevel", "error", ...inputArgs(ffmpeg),
     "-ac", "1", "-ar", String(RATE), "-t", "300", "-f", "s16le", "-flush_packets", "1", "pipe:1"],
@@ -435,6 +463,7 @@ async function record() {
   const timer = setTimeout(() => ff.kill(), 120);
   await exited;
   clearTimeout(timer);
+  try { keyWatch?.kill(); } catch {}
   aborter?.abort(); // the final pass replaces the draft in progress
   while (busy) await sleep(10);
   for (const f of [STOP, CANCEL, READY, PID, LEVEL]) rm(f);
@@ -454,7 +483,7 @@ async function record() {
     if (!committed && !tail) throw e;
     committed = joinText(committed, tail);
   }
-  out({ text: committed, seconds: (Date.now() - started) / 1000 });
+  out({ text: committed, seconds: (Date.now() - started) / 1000, keyUp: releasedAt ? (releasedAt - started) / 1000 : null });
 }
 
 function restore() {
