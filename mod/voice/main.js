@@ -17,7 +17,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings } from "herdr";
+import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings, shared, setShared } from "herdr";
 
 const FAST_GAP = 150;    // ms between key repeats (taps are never this close)
 const RELEASE_GAP = 350; // ms without a repeat: released
@@ -25,8 +25,10 @@ const HELPER = `${appHome()}/mods/voice/voice.mjs`;
 const BARS = 14;         // the level meter's history
 const RED = "#e5484d", AMBER = "#f5a524", GREEN = "#30a46c";
 const PILL_W = 300, PILL_H = 30;
-const PILL = 2;          // the pill window's version (older ones replace themselves)
-const ABOVE_BOTTOM = 112; // px from the window's bottom: just above Claude Code's prompt
+const PILL = 6;          // the pill window's version (older ones replace themselves)
+// Re-place the pill once per app start (or reload), so it follows a resized window.
+let placedThisRun = false;
+const MARGIN = 8;        // px from the window's bottom edge (centered across it)
 
 export default class Voice extends View {
   init(_props, cx) {
@@ -42,12 +44,16 @@ export default class Voice extends View {
     const p = props() || {};
     // Opening the pill (mod.open, from the palette or the installer) goes in
     // two steps: a see-through window as big as Herdr's measures it, then the
-    // pill opens at the bottom center, near the prompt where the text appears.
+    // pill opens at the bottom center of the window, below the prompt.
     // Drag it anywhere: Herdr remembers the spot, and it reopens on every start.
     if (p.measure) {
       this.measurer = true;
       cx.timer.after(1500, () => this.place(null)); // no size reported: a fallback spot
       return;
+    }
+    if (p.pill === PILL && !placedThisRun) {
+      placedThisRun = true;
+      run("mod.open", { name: "voice" }); // measure the window again; a new spot replaces this pill
     }
     if (p.pill !== PILL) {
       this.launcher = true;
@@ -61,6 +67,7 @@ export default class Voice extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
+        if (this.retired) continue; // a newer pill handles keys
         if (c === "space") this.space(cx);
         else if (c === "enter") this.enter(cx);
         else if (c === "stop") this.stop(cx);
@@ -73,10 +80,14 @@ export default class Voice extends View {
     this.placed = true;
     const zoom = settings()?.zoom || 1;
     const w = size ? size.width / zoom : 0, h = size ? size.height / zoom : 0;
-    const at = w > PILL_W && h > ABOVE_BOTTOM + PILL_H
-      ? { x: Math.round((w - PILL_W) / 2), y: Math.round(h - ABOVE_BOTTOM - PILL_H) }
+    const at = w > PILL_W + MARGIN && h > PILL_H + MARGIN
+      ? { x: Math.round((w - PILL_W) / 2), y: Math.round(h - PILL_H - MARGIN) }
       : { x: 400, y: 600 };
-    openOverlay({ mod: "voice", props: { pill: PILL }, kind: "window", key: "voice-pill", keep: true, width: PILL_W, height: PILL_H, at });
+    // The window size is in the key: a new size opens a new pill, and the old one closes itself.
+    const key = `voice-pill-${PILL}-${Math.round(w)}x${Math.round(h)}`;
+    placedThisRun = true;
+    setShared("voice.pill", key);
+    openOverlay({ mod: "voice", props: { pill: PILL, key }, kind: "window", key, keep: true, width: PILL_W, height: PILL_H, at });
     closeOverlay(props()?.overlay);
   }
 
@@ -162,9 +173,10 @@ export default class Voice extends View {
       this.final = true;
       this.watch?.cancel();
       this.watch = null;
-      if (res.error) {
-        this.message = res.error;
-        notify({ title: "Voice typing failed", body: res.error, level: "error" });
+      if (res.error || typeof res.text !== "string") {
+        // Keep whatever the drafts typed: never erase text because a take failed.
+        this.message = res.error || (res.cancelled ? "Stopped" : "Stopped early");
+        if (res.error) notify({ title: "Voice typing failed", body: res.error, level: "error" });
       } else if (res.text || this.typed.length) {
         this.show(cx, res.text || "");
         this.message = res.text ? (res.text.length > 60 ? res.text.slice(0, 57) + "…" : res.text) : "";
@@ -241,6 +253,11 @@ export default class Voice extends View {
   render(cx) {
     const t = theme();
     if (this.launcher) return div();
+    const current = shared("voice.pill");
+    if (!this.measurer && props()?.key && current && current !== props().key) {
+      if (!this.retired) { this.retired = true; closeOverlay(props().overlay); } // a newer pill took over
+      return div();
+    }
     if (this.measurer) return div().id("measure").size_full().on_size_change((size, _cx) => { if (size?.width > 0) this.place(size); });
     const p = this.phase;
     const dot = (color) => div().w(8).h(8).rounded(4).bg(color);

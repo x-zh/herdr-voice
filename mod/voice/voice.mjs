@@ -27,7 +27,7 @@ import net from "node:net";
 
 const HOME = os.homedir();
 const BASE = path.join(HOME, ".herdr-voice");
-const RUN = path.join(BASE, "run");
+const RUN = process.env.HERDR_VOICE_RUN || path.join(BASE, "run"); // tests use their own
 const PCM = path.join(RUN, "take.pcm");
 const WAV = path.join(RUN, "take.wav");
 const PARTIAL = path.join(RUN, "partial.json");
@@ -376,6 +376,7 @@ async function record() {
     if (!final && (win.length < BPS * 0.5 || pcm.length - lastLen < BPS * 0.2)) return;
     lastLen = pcm.length;
     if (!speechIn(offset, pcm.length, b)) {
+      if (final) { committed = joinText(committed, tail); tail = ""; return; } // keep the last draft
       // Only quiet since the last piece: drop it so pieces stay short.
       if (win.length > BPS * 2) offset = pcm.length - (BPS * 0.5);
       return;
@@ -429,8 +430,9 @@ async function record() {
     if (!busy && Date.now() >= nextAt) draft();
     await sleep(20);
   }
+  // The audio is already here: stop the mic now (a moment for the last packet).
   if (!done) { try { ff.stdin.write("q"); ff.stdin.end(); } catch {} }
-  const timer = setTimeout(() => ff.kill(), 3000);
+  const timer = setTimeout(() => ff.kill(), 120);
   await exited;
   clearTimeout(timer);
   aborter?.abort(); // the final pass replaces the draft in progress
@@ -444,8 +446,14 @@ async function record() {
   fs.writeFileSync(WAV, wavOf(pcm));
   measure(pcm);
   if (!committed && !speechIn(0, pcm.length, bar())) return out({ text: "", silent: true });
-  if (await serverReady) await step(true);
-  else committed = inferCli(WAV);
+  try {
+    if (await serverReady) await step(true);
+    else committed = inferCli(WAV);
+  } catch (e) {
+    // The final pass failed: keep what the drafts had.
+    if (!committed && !tail) throw e;
+    committed = joinText(committed, tail);
+  }
   out({ text: committed, seconds: (Date.now() - started) / 1000 });
 }
 
