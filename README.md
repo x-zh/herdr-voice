@@ -44,6 +44,7 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 - **Escape** while holding drops the take.
 - Keys you press before the text is in (such as Enter) are sent right after it, in order.
+- You can read the whole text in the prompt before you send it. Claude Code folds a paste of over 800 characters into `[Pasted text #1]`, so long takes go in as a few shorter pastes.
 - Switching to another window while holding ends the take; the text still goes to the pane you started in.
 - The mod borrows your clipboard to paste, and puts back the text that was on it. An image on the clipboard is lost.
 - The pill sits at the bottom center of the window and is invisible when idle. After resizing the window, open **Voice typing: show the mic** from the palette to center it again.
@@ -68,7 +69,7 @@ It's one file, `mod/voice/main.js`:
 
 1. Key repeat tells a hold from a tap. On a hold, the pill takes the keyboard, so it gets the real key-up.
 2. ffmpeg streams the microphone to the mod over a local socket. Audio stays in memory until you let go.
-3. When you let go (plus 0.35 s, for the end of the last word), the whole take goes to `whisper-server` once, and the text is pasted once. Whisper is never asked to finish from a short piece of audio: it makes things up, and the end of what you said is lost.
+3. When you let go (plus 0.35 s, for the end of the last word), the whole take goes to `whisper-server` once, and the text is pasted. Whisper is never asked to finish from a short piece of audio: it makes things up, and the end of what you said is lost.
 
 `whisper-server` keeps the model loaded between takes (about 1 GB of GPU memory). The mod starts it through herdr-core as the terminal `voice-whisper`: `hc read voice-whisper` shows its log, and `hc kill voice-whisper` frees the memory until the next take.
 

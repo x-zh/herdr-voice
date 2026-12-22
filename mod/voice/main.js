@@ -111,7 +111,18 @@ async function transcribe(c, pcm) {
   if (!r.ok || j.error) throw new Error(`whisper-server: ${j.error || r.status}`);
   // Lines are Whisper's segments. Bracketed ones are sounds: [BLANK_AUDIO], (music).
   const lines = (j.text || "").split("\n").map((l) => l.trim()).filter((l) => /[\p{L}\p{N}]/u.test(l) && !/^[[(（【].*[\])）】]$/.test(l));
-  return lines.reduce((t, l) => (t && !(WIDE.test(t.at(-1)) && WIDE.test(l[0])) ? `${t} ${l}` : t + l), "");
+  return lines.reduce((t, l) => (!t ? l : WIDE.test(t.at(-1)) && WIDE.test(l[0]) ? t + l : `${t} ${resume(t, l)}`), "");
+}
+
+// After a pause in the middle of a sentence, Whisper starts the next line with
+// a capital ("but" / "It's not"). Undo that for everyday words; names keep theirs.
+const EVERYDAY = new Set(("a an the and but or so because then than that this these those there here it he she we you they which who what when where why how if " +
+  "while until to of in on at for from with without by as about into is are was were be been isn aren wasn weren do don does doesn did didn have haven has hasn had " +
+  "can could couldn should shouldn would wouldn won not no my your our their his her its like just also maybe even only after before once let more some any all").split(" "));
+function resume(before, line) {
+  const word = /^[A-Z][a-z]*/.exec(line)?.[0].toLowerCase();
+  const ended = /[.!?。！？]["”’)]*$/u.test(before) && !/(\.\.\.|…)$/.test(before);
+  return !ended && EVERYDAY.has(word) ? line[0].toLowerCase() + line.slice(1) : line;
 }
 
 // How loud a chunk is, 0..1, for the pill's bars.
@@ -176,10 +187,9 @@ export default class Voice extends View {
     if (this.phase === "starting" || this.phase === "listening") return; // repeats from before the pill had the keyboard
     if (this.phase === "finishing") { if (!this.fast) this.keys.push("space"); return; }
     if (this.fast < 2) { run("terminal.send_key", { keys: "space" }); return; }
-    // Held: take back the two spaces already typed.
+    // Held: take back the spaces already typed (the press and two repeats).
     this.fast = 0;
-    run("terminal.send_key", { keys: "backspace" });
-    run("terminal.send_key", { keys: "backspace" });
+    for (let i = 0; i < 3; i++) run("terminal.send_key", { keys: "backspace" });
     cx.spawn((cx) => this.take(cx));
   }
 
@@ -292,14 +302,19 @@ export default class Voice extends View {
     return audio();
   }
 
-  // Paste the text where you started, then put your clipboard back.
+  // Paste the text where you started, then put your clipboard back. Claude Code
+  // folds a paste of over 800 characters into "[Pasted text #1]", so a long take
+  // goes in as a few shorter pastes: you can read it all before you send it.
   async type(cx, target, text) {
     const mine = cx.read_from_clipboard();
-    cx.write_to_clipboard(text);
-    if (target) run("pane.focus", { terminal: target });
-    run("terminal.paste");
-    await wait(cx, 300); // read by now: waiting keys may follow
-    if (mine !== undefined && cx.read_from_clipboard() === text) cx.write_to_clipboard(mine);
+    let piece;
+    for (piece of text.match(/[^]{1,700}(?=\s|$)|[^]{1,700}/gu)) {
+      cx.write_to_clipboard(piece);
+      if (target) run("pane.focus", { terminal: target });
+      run("terminal.paste");
+      await wait(cx, 300); // read by now: the next piece or waiting keys may follow
+    }
+    if (mine !== undefined && cx.read_from_clipboard() === piece) cx.write_to_clipboard(mine);
   }
 
   render(cx) {
