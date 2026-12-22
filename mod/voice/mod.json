@@ -1,18 +1,6 @@
 {
   "place": "none",
   "palette": [
-    {
-      "title": "Voice typing: show the mic",
-      "command": "mod.open",
-      "args": {
-        "name": "voice"
-      },
-      "words": "voice dictation mic speech whisper"
-    },
-    {
-      "title": "Voice typing: stop listening",
-      "command": "voice.stop",
-      "words": "voice dictation mic"
-    }
+    { "title": "Voice typing: turn on", "command": "mod.open", "args": { "name": "voice" }, "words": "voice dictation mic speech whisper" }
   ]
 }

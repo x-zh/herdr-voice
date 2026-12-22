@@ -4,96 +4,77 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo    = if ($env:HERDR_VOICE_REPO) { $env:HERDR_VOICE_REPO } else { 'x-zh/herdr-voice' }
-$Branch  = if ($env:HERDR_VOICE_BRANCH) { $env:HERDR_VOICE_BRANCH } else { 'main' }
-$AppHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config\herdr-app' }
-$Base    = Join-Path $HOME '.herdr-voice'
-$Model   = if ($env:HERDR_VOICE_MODEL) { $env:HERDR_VOICE_MODEL } else { 'ggml-large-v3-turbo-q5_0.bin' }
-$Whisper = 'b5907' # whisper.cpp release with Windows builds
+$From   = 'https://raw.githubusercontent.com/x-zh/herdr-voice/main/mod/voice'
+$Base   = "$HOME\.herdr-voice"
+$Server = "$Base\bin\whisper-server.exe"
+$Model  = "$Base\models\ggml-large-v3-turbo-q5_0.bin"
+$Mod    = "$(if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { "$HOME\.config\herdr-app" })\mods\voice"
 
-function Say($m) { Write-Host "==> $m" -ForegroundColor Cyan }
-function Fail($m) { Write-Host "error: $m" -ForegroundColor Red; throw $m }
-function Have($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
-# herdr-app.exe is a GUI program: PowerShell waits for it, and sets $LASTEXITCODE, only when its output is piped.
-function Invoke-Herdr { $ErrorActionPreference = 'Continue'; & $Herdr @args 2>&1 | Out-String }
+# Programs installed since this window opened are only on the stored PATH.
+$OldPath = "$env:Path;$env:LOCALAPPDATA\Programs\herdr-app"
+function Update-Path { $env:Path = (@($OldPath) + ('User', 'Machine' | ForEach-Object { [Environment]::GetEnvironmentVariable('Path', $_) })) -join ';' }
+Update-Path
 
-# ---- Herdr must be installed and running 
-$Herdr = (Get-Command herdr-app -ErrorAction SilentlyContinue).Source
-if (-not $Herdr) { $Herdr = Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe' }
-if (-not (Test-Path $Herdr)) { Fail 'herdr-app not found. Install the Herdr app and open it once.' }
-if (-not (Test-Path $AppHome)) { Fail "$AppHome not found. Open the Herdr app once, then run this again." }
-$null = Invoke-Herdr status
-if ($LASTEXITCODE -ne 0) { Fail "The Herdr app isn't running. Open it, then run this again." }
-
-# ---- ffmpeg (the mic)
-function Find-Ffmpeg {
-  $f = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
-  if (-not $f) { $f = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\Gyan.FFmpeg*\*\bin\ffmpeg.exe') -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName }
-  $f
+function Say($text) { Write-Host "==> $text" -ForegroundColor Cyan }
+function Have($command) { [bool](Get-Command $command -ErrorAction SilentlyContinue) }
+function Download($url, $to) {
+  curl.exe -fL --progress-bar -o "$to.part" $url
+  if ($LASTEXITCODE) { throw "Couldn't download $url" }
+  Move-Item "$to.part" $to -Force
 }
-if (-not (Find-Ffmpeg)) { Say 'Installing ffmpeg'; winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements }
-$ffmpeg = Find-Ffmpeg
-if (-not $ffmpeg) { Fail 'ffmpeg not found after installing it: open a new terminal and run this again.' }
+# herdr-app.exe is a GUI program: PowerShell waits for it only when its output is piped.
+function Herdr { $ErrorActionPreference = 'Continue'; herdr-app.exe @args 2>&1 | Out-String }
 
-# ---- whisper.cpp (speech to text): the NVIDIA build when there's an NVIDIA GPU
-$bin = Join-Path $Base 'bin'
-if (-not (Test-Path (Join-Path $bin 'whisper-server.exe'))) {
-  $asset = if (Have nvidia-smi) { 'whisper-bin-win-cuda-12.4.0-x64.zip' } else { 'whisper-bin-x64.zip' }
-  Say "Downloading whisper.cpp ($asset)"
-  $tmp = Join-Path $env:TEMP "herdr-voice-$([guid]::NewGuid())"
-  New-Item -ItemType Directory -Force $tmp | Out-Null
-  Invoke-WebRequest "https://github.com/ggml-org/whisper.cpp/releases/download/$Whisper/$asset" -OutFile "$tmp\w.zip"
-  Expand-Archive "$tmp\w.zip" "$tmp\x"
-  $server = Get-ChildItem "$tmp\x" -Recurse -Filter whisper-server.exe | Select-Object -First 1
-  if (-not $server) { Fail "whisper-server.exe not in $asset" }
-  New-Item -ItemType Directory -Force $bin | Out-Null
-  Copy-Item (Join-Path $server.DirectoryName '*') $bin -Recurse -Force
-  Remove-Item $tmp -Recurse -Force
+if (-not (Have herdr-app.exe) -or (Herdr status) -notmatch '"layout"') { throw "The Herdr app isn't running. Install it (https://herdr.dev), open it, then run this again." }
+
+# ffmpeg records the mic.
+if (-not (Have ffmpeg)) {
+  Say 'Installing ffmpeg'
+  winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements
+  Update-Path
 }
 
-# ---- the speech model (~550 MB, once)
-$models = Join-Path $Base 'models'
-New-Item -ItemType Directory -Force $models | Out-Null
-$modelPath = Join-Path $models $Model
-if (-not (Test-Path $modelPath)) {
-  Say "Downloading the speech model $Model"
-  Invoke-WebRequest "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$Model" -OutFile "$modelPath.part"
-  Move-Item "$modelPath.part" $modelPath -Force
+New-Item -ItemType Directory -Force "$Base\bin", "$Base\models", $Mod | Out-Null
+
+# whisper.cpp turns speech into text. The CUDA build is for NVIDIA GPUs.
+if (-not (Test-Path $Server)) {
+  $build = if (Have nvidia-smi) { 'whisper-bin-win-cuda-12.4.0-x64' } else { 'whisper-bin-x64' }
+  $tmp = "$env:TEMP\herdr-voice-$(New-Guid)"
+  Say "Downloading whisper.cpp ($build)"
+  Download "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/$build.zip" "$tmp.zip"
+  Expand-Archive "$tmp.zip" $tmp
+  Get-ChildItem $tmp -Recurse -Filter whisper-server.exe | ForEach-Object { Copy-Item "$($_.DirectoryName)\*" "$Base\bin" -Recurse -Force }
+  Remove-Item $tmp, "$tmp.zip" -Recurse -Force
 }
 
-# ---- where things are (yours to edit; never overwritten)
-$config = Join-Path $Base 'config.json'
-if (-not (Test-Path $config)) {
-  $json = [ordered]@{ ffmpeg = $ffmpeg; server = (Join-Path $bin 'whisper-server.exe'); model = $modelPath } | ConvertTo-Json
-  [IO.File]::WriteAllText($config, $json + "`n") # UTF-8 without a byte-order mark
+if (-not (Test-Path $Model)) {
+  Say 'Downloading the speech model (550 MB)'
+  Download "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$(Split-Path $Model -Leaf)" $Model
 }
 
-# ---- the mod: from this checkout, or downloaded
-if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'mod\voice\main.js'))) { $src = $PSScriptRoot }
-else {
-  Say "Downloading $Repo"
-  $tmp = Join-Path $env:TEMP "herdr-voice-$([guid]::NewGuid())"
-  New-Item -ItemType Directory -Force $tmp | Out-Null
-  Invoke-WebRequest "https://github.com/$Repo/archive/refs/heads/$Branch.zip" -OutFile "$tmp\r.zip"
-  Expand-Archive "$tmp\r.zip" "$tmp\x"
-  $src = (Get-ChildItem "$tmp\x" -Directory | Select-Object -First 1).FullName
+# Where things are. Yours to edit: never overwritten.
+if (-not (Test-Path "$Base\config.json")) {
+  $json = [ordered]@{ ffmpeg = (Get-Command ffmpeg).Source; server = $Server; model = $Model } | ConvertTo-Json
+  [IO.File]::WriteAllText("$Base\config.json", $json) # UTF-8 without a byte-order mark
 }
-Say "Installing the mod into $AppHome\mods\voice"
-$mod = Join-Path $AppHome 'mods\voice'
-$keys = Join-Path $AppHome 'keys.json'
-$backup = Join-Path $Base 'keys.json.before-voice'
-if ((Test-Path $keys) -and -not (Test-Path $backup)) { Copy-Item $keys $backup }
-New-Item -ItemType Directory -Force $mod | Out-Null
-foreach ($f in 'mod.json', 'main.js') { Copy-Item (Join-Path $src "mod\voice\$f") $mod -Force }
-Remove-Item (Join-Path $mod 'voice.mjs') -ErrorAction SilentlyContinue # older versions
 
-# ---- open it: it binds Space, and reopens by itself on every start
-$null = Invoke-Herdr do mod.open --name voice
-$ok = $false
-for ($i = 0; $i -lt 40 -and -not $ok; $i++) { Start-Sleep -Milliseconds 250; $ok = (Test-Path $keys) -and ((Get-Content $keys -Raw) -match '"voice\.space"') -and ((Invoke-Herdr status) -match '"voice"') }
-if (-not $ok) { Fail "The mod didn't start. Try: herdr-app check $mod" }
+# The mod: from this checkout, or downloaded.
+Say "Installing the mod into $Mod"
+foreach ($f in 'mod.json', 'main.js') {
+  if ($PSScriptRoot) { Copy-Item "$PSScriptRoot\mod\voice\$f" $Mod -Force } else { Download "$From/$f" "$Mod\$f" }
+}
 
-Write-Host ''
-Write-Host 'Done. In any Herdr terminal, hold Space and talk; let go to type it.'
-Write-Host 'Tapping Space types a space as usual.'
-Write-Host "Settings: $Base\config.json  (see README)"
+# Open it. It sends Space in terminals to itself, and Herdr reopens it on every start.
+for ($i = 1; ; $i++) { # Herdr takes a moment to notice a new mod
+  $null = Herdr do mod.open --name voice
+  Start-Sleep 1
+  if ((Herdr status) -match '"voice"') { break }
+  if ($i -eq 8) { throw "The mod didn't start. This says why: herdr-app check $Mod" }
+}
+
+Write-Host @"
+
+Done. In any Herdr terminal, hold Space and talk; let go to type it.
+Tapping Space types a space as usual.
+Settings: $Base\config.json (see README)
+"@

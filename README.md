@@ -26,8 +26,8 @@ irm https://raw.githubusercontent.com/x-zh/herdr-voice/main/install.ps1 | iex
 The installer:
 
 1. Installs `ffmpeg` and `whisper.cpp` if they're missing: with Homebrew on macOS; on Windows with winget and the whisper.cpp release (the CUDA build when there's an NVIDIA GPU).
-2. Downloads the speech model (~550 MB) to `~/.herdr-voice/models`, and writes `~/.herdr-voice/config.json`.
-3. Copies the mod to `~/.config/herdr-app/mods/voice` and opens it. The mod adds `"space": "voice.space"` to the `terminal` section of `keys.json`; your old file is saved to `~/.herdr-voice/keys.json.before-voice` first.
+2. Downloads the speech model (550 MB) to `~/.herdr-voice/models`, and writes `~/.herdr-voice/config.json`.
+3. Copies the mod to `~/.config/herdr-app/mods/voice` and opens it. The mod adds `"space": "voice.space"` to the `terminal` section of `keys.json`.
 
 To update, run the same command again.
 
@@ -38,16 +38,16 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 | Pill | Meaning |
 |---|---|
 | amber: "Starting mic…" | keep holding; start talking when it turns red |
-| red, with level bars | talk; the pill previews the latest words |
-| blue: "Finishing…" | you let go; the whole take is being transcribed (about a second for 40 s of speech on a GPU) |
+| red, with level bars | talk; your words so far appear, and the pill grows with them |
+| blue: "Finishing…" | you let go; the whole take is being transcribed (about a second on a GPU, more for long takes) |
 | green ✓ | typed |
 
 - **Escape** while holding drops the take.
 - Keys you press before the text is in (such as Enter) are sent right after it, in order.
+- The text ends with a space, so two takes don't run together.
 - You can read the whole text in the prompt before you send it. Claude Code folds a paste of over 800 characters into `[Pasted text #1]`, so long takes go in as a few shorter pastes.
-- Switching to another window while holding ends the take; the text still goes to the pane you started in.
+- Switching to another window while holding ends the take; the text still goes to the pane you started in. If you closed that pane, your words are left on the clipboard.
 - The mod borrows your clipboard to paste, and puts back the text that was on it. An image on the clipboard is lost.
-- The pill sits at the bottom center of the window and is invisible when idle. After resizing the window, open **Voice typing: show the mic** from the palette to center it again.
 - The last take is kept in `~/.config/herdr-app/data/` (`voice-last.wav`, `voice-last.json`), so you can see what it heard. The next take replaces it.
 
 ## Settings
@@ -55,7 +55,7 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 `~/.herdr-voice/config.json`; changes apply on the next take.
 
 - `ffmpeg`, `server`, `model`: paths to ffmpeg, `whisper-server` and the model.
-- `language`: `"auto"` (default), `"en"`, `"zh"`, …. Fixing it helps short takes.
+- `language`: `"auto"` (default), `"en"`, `"zh"`, …. Fixing it is a little faster and helps short takes.
 - `prompt`: a sentence whose style Whisper copies. The default gets punctuation into long takes; `"以下是普通话的句子，使用简体中文。"` makes Chinese come out in simplified characters.
 - `input`: which microphone:
   - macOS: `":0"`, `":1"`, …. List them with `ffmpeg -f avfoundation -list_devices true -i ""`.
@@ -67,15 +67,15 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 It's one file, `mod/voice/main.js`:
 
-1. Key repeat tells a hold from a tap. On a hold, the pill takes the keyboard, so it gets the real key-up.
-2. ffmpeg streams the microphone to the mod over a local socket. Audio stays in memory until you let go.
+1. Herdr sends Space in terminals to the mod. An invisible 2-pixel window listens for it and passes taps on. Key repeat tells a hold from a tap.
+2. A hold opens the pill, which lives for one take. It has the keyboard, so it sees you let go. ffmpeg streams the microphone to it over a local socket, and the audio stays in memory.
 3. When you let go (plus 0.35 s, for the end of the last word), the whole take goes to `whisper-server` once, and the text is pasted. Whisper is never asked to finish from a short piece of audio: it makes things up, and the end of what you said is lost.
 
 `whisper-server` keeps the model loaded between takes (about 1 GB of GPU memory). The mod starts it through herdr-core as the terminal `voice-whisper`: `hc read voice-whisper` shows its log, and `hc kill voice-whisper` frees the memory until the next take.
 
 ## If Space stops working
 
-Space in terminals works only while the mod is open. Open **Voice typing: show the mic** from the palette, or delete the `"space": "voice.space"` line from `keys.json`. `ctrl-alt-shift-escape` resets Herdr's keys and layout.
+Open **Voice typing: turn on** from the palette. `ctrl-alt-shift-escape` resets Herdr's keys and layout.
 
 ## Uninstall
 
