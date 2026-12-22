@@ -248,7 +248,10 @@ async function inferSegments(pcm, signal) {
   const j = await r.json();
   if (j.error) throw new Error(`whisper-server: ${j.error}`);
   const segs = Array.isArray(j.segments) ? j.segments : [{ start: 0, end: 0, text: j.text || "" }];
-  return segs.map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: clean(s.text || "") })).filter((s) => s.text);
+  // Whisper invents words for silence ("Thank you."); its no-speech score
+  // gives them away.
+  return segs.map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: clean(s.text || ""), quiet: Number(s.no_speech_prob) || 0 }))
+    .filter((s) => s.text && s.quiet < (cfg.no_speech ?? 0.6));
 }
 
 function inferCli(file) {
@@ -268,13 +271,26 @@ const WIDE = /[⺀-鿿가-힯豈-﫿＀-￯　-〿]/u;
 const midSentence = (a, b) => !/[.!?。！？]["”’)]?$/u.test(a) && /^[A-Z][a-z]+\b/.test(b) && !/^I\b/.test(b) ? b[0].toLowerCase() + b.slice(1) : b;
 // Where a piece was cut, Whisper may hear the boundary word twice ("before you you commit").
 const word = (w) => (w || "").toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
+// Pieces overlap a little (so no word is cut off): drop the words of b that
+// repeat the end of a. Up to 8 words; for Chinese and the like, characters.
 function dropRepeat(a, b) {
-  const last = word(a.split(" ").pop()), [first, ...rest] = b.split(" ");
-  return last && rest.length && word(first) === last ? rest.join(" ") : b;
+  const aw = a.split(" ").map(word), bw = b.split(" ");
+  for (let k = Math.min(8, aw.length, bw.length - 1); k >= 1; k--) {
+    const tail = aw.slice(-k), head = bw.slice(0, k).map(word);
+    if (tail.every((w, i) => w && w === head[i])) return bw.slice(k).join(" ");
+  }
+  return b;
+}
+function dropRepeatWide(a, b) {
+  const pa = [...a.replace(/[\p{P}\s]/gu, "")], pb = [...b];
+  for (let k = Math.min(12, pa.length, pb.length - 1); k >= 2; k--) {
+    if (pa.slice(-k).join("") === pb.slice(0, k).join("")) return pb.slice(k).join("");
+  }
+  return b;
 }
 const joinText = (a, b) => {
   if (!a || !b) return a || b;
-  if (WIDE.test(a.at(-1)) && WIDE.test(b[0])) return a + b;
+  if (WIDE.test(a.at(-1)) && WIDE.test(b[0])) return a + dropRepeatWide(a, b);
   return `${a} ${midSentence(a, dropRepeat(a, b))}`;
 };
 const joinSegs = (segs) => segs.reduce((t, s) => joinText(t, s.text), "");
@@ -362,8 +378,7 @@ async function record() {
     return b.subarray(0, b.length - (b.length % 2));
   };
 
-  // Loudness of every 30 ms frame so far, and the bar speech must clear:
-  // 3x the quietest fifth of the take, at least config "threshold".
+  // Loudness of every 30 ms frame so far (the pill's level meter).
   const F = 480, FB = F * 2, BPS = RATE * 2;
   const rms = [];
   const measure = (pcm) => {
@@ -373,14 +388,6 @@ async function record() {
       rms.push(Math.sqrt(s / F));
     }
   };
-  const bar = () => {
-    const xs = rms.slice(3); // skip the mic's opening click
-    if (xs.length < 8) return Infinity;
-    const floor = [...xs].sort((a, b) => a - b)[Math.floor(xs.length * 0.2)];
-    return Math.max(cfg.threshold ?? 0.004, floor * 3);
-  };
-  const speechIn = (from, to, b) => rms.slice(Math.max(3, Math.floor(from / FB)), Math.floor(to / FB)).filter((r) => r > b).length >= 8;
-  const quietTail = (b) => { let n = 0; for (let i = rms.length - 1; i >= 0 && rms[i] <= b; i--) n++; return n * F / RATE; };
 
   let committed = "";   // locked-in text
   let offset = 0;       // audio bytes it covers
@@ -395,37 +402,48 @@ async function record() {
     fs.renameSync(tmp, PARTIAL);
   };
 
-  // Transcribe the audio after `offset`; lock in what's finished.
+  // Transcribe the audio after `offset`; lock in what's finished. Loudness
+  // isn't used to find pauses: on a quiet mic speech can be as quiet as the
+  // room, and Whisper hears it anyway. Whisper's own segments say where to cut.
+  // Whisper's stock inventions for silence: dropped unless the audio under
+  // them is clearly louder than the room.
+  const STOCK = /^(thank you( (so much|very much|for watching))?|thanks( for watching)?|you|bye|okay|so|uh|um|hmm|字幕.*|.*amara\.org.*|谢谢(观看|收看|大家)?|请不吝点赞.*|ご視聴.*)[.!。！]?$/iu;
+  const roomFloor = () => {
+    const xs = rms.slice(3);
+    return xs.length ? [...xs].sort((x, y) => x - y)[Math.floor(xs.length * 0.2)] : 0;
+  };
+  const louderThanRoom = (from, to) => {
+    const f = roomFloor() * 2.5;
+    return rms.slice(Math.floor(from / FB), Math.ceil(to / FB)).filter((r) => r > f).length >= 5;
+  };
+  const real = (segs, base) => segs.filter((x) => /[\p{L}\p{N}]/u.test(x.text) &&
+    !(STOCK.test(x.text) && !louderThanRoom(base + x.start * BPS, base + x.end * BPS)));
+
   const step = async (final) => {
     const pcm = audio();
     measure(pcm);
-    const b = bar();
     const win = pcm.subarray(offset);
     if (!final && (win.length < BPS * 0.5 || pcm.length - lastLen < BPS * 0.2)) return;
     lastLen = pcm.length;
-    if (!speechIn(offset, pcm.length, b)) {
-      if (final) { committed = joinText(committed, tail); tail = ""; return; } // keep the last draft
-      // Only quiet since the last piece: drop it so pieces stay short.
-      if (win.length > BPS * 2) offset = pcm.length - (BPS * 0.5);
-      return;
-    }
+    if (win.length < BPS * 0.3) { if (final) { committed = joinText(committed, tail); tail = ""; } return; }
     const t = Date.now();
     // (No prompt with the text so far: it makes Whisper repeat it.)
-    const segs = await inferSegments(win, final ? undefined : (aborter = new AbortController()).signal);
-    debug(`${final ? "final" : "draft"} ${(win.length / BPS).toFixed(1)}s audio -> ${Date.now() - t} ms, ${segs.length} segments`);
-    const quiet = quietTail(b);
+    const segs = real(await inferSegments(win, final ? undefined : (aborter = new AbortController()).signal), offset);
     const secs = win.length / BPS;
-    if (final || (quiet >= 0.6 && secs - quiet > 0.3) || secs > 20) {
-      // A pause (or the end): all of it is finished.
+    debug(`${final ? "final" : "draft"} ${(offset / BPS).toFixed(1)}+${secs.toFixed(1)}s -> ${Date.now() - t} ms: ${segs.map((x) => `[${x.start.toFixed(1)}-${x.end.toFixed(1)}] ${x.text}`).join(" ")}`);
+    if (final || secs > 15) {
+      // The end (or a very long stretch): all of it is finished.
       committed = joinText(committed, joinSegs(segs));
       tail = "";
       offset = pcm.length;
-    } else if (secs > 6 && segs.length >= 2) {
-      // Talking on: lock in all but the last segment, which may still change.
+    } else if (secs > 4 && segs.length >= 2) {
+      // Lock in all but the last segment, which may still change.
       const last = segs[segs.length - 1];
       committed = joinText(committed, joinSegs(segs.slice(0, -1)));
       tail = last.text;
-      offset += Math.floor(last.start * RATE) * 2;
+      // Start the next piece a little before the cut: Whisper's times can be
+      // late, and the overlap is taken out again when the texts are joined.
+      offset += Math.floor(Math.max(0, last.start - 0.4) * RATE) * 2;
     } else {
       tail = joinSegs(segs);
     }
@@ -474,15 +492,16 @@ async function record() {
   if (pcm.length < BPS * 0.3) return out(err.trim() ? { error: err.trim().split("\n").pop() } : { text: "" });
   fs.writeFileSync(WAV, wavOf(pcm));
   measure(pcm);
-  if (!committed && !speechIn(0, pcm.length, bar())) return out({ text: "", silent: true });
   try {
     if (await serverReady) await step(true);
     else committed = inferCli(WAV);
   } catch (e) {
     // The final pass failed: keep what the drafts had.
+    debug(`final failed: ${e?.stack || e}`);
     if (!committed && !tail) throw e;
     committed = joinText(committed, tail);
   }
+  if (!committed) return out({ text: "", silent: true, seconds: (Date.now() - started) / 1000 });
   out({ text: committed, seconds: (Date.now() - started) / 1000, keyUp: releasedAt ? (releasedAt - started) / 1000 : null });
 }
 

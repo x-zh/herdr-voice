@@ -63,8 +63,7 @@ Put settings in `~/.herdr-voice/config.json`. Every key is optional, and changes
   "language": "auto",
   "prompt": "以下是普通话的句子，使用简体中文。",
   "every": 200,
-  "input": ":0",
-  "threshold": 0.004
+  "input": ":0"
 }
 ```
 
@@ -74,7 +73,6 @@ Put settings in `~/.herdr-voice/config.json`. Every key is optional, and changes
 - `input`: which microphone to use:
   - macOS: `:0` or `:1` and so on. List them with `ffmpeg -f avfoundation -list_devices true -i ""`.
   - Windows: the device name, from `ffmpeg -list_devices true -f dshow -i dummy`.
-- `threshold`: the lowest level that counts as speech, used to skip silent takes.
 - `ffmpeg`, `whisper`, `server`, `model`, `port`: paths and the port, when the defaults aren't right.
 
 To see what the helper found, run `node ~/.config/herdr-app/mods/voice/voice.mjs doctor`.
@@ -99,6 +97,6 @@ To fix everything at once, `ctrl-alt-shift-escape` resets Herdr's keys and layou
   - It records with ffmpeg: avfoundation on macOS, dshow on Windows, PulseAudio on Linux.
   - While you talk, it sends the audio since the last locked-in point to `whisper-server`, and writes each draft to `~/.herdr-voice/run/partial.json` and the mic level to `run/level`.
   - When you let go, it does a final pass.
-  - It drops silent takes, because Whisper invents "Thank you." for silence.
+  - Pieces are cut where Whisper's own segments end (with a short overlap), not by loudness, so quiet voices aren't mistaken for silence. Whisper's stock inventions for silence ("Thank you.") are dropped unless the audio under them is louder than the room.
 
 MIT license.
