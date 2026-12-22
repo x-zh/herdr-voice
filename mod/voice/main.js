@@ -17,13 +17,16 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay } from "herdr";
+import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings } from "herdr";
 
 const FAST_GAP = 150;    // ms between key repeats (taps are never this close)
 const RELEASE_GAP = 350; // ms without a repeat: released
 const HELPER = `${appHome()}/mods/voice/voice.mjs`;
 const BARS = 14;         // the level meter's history
 const RED = "#e5484d", AMBER = "#f5a524", GREEN = "#30a46c";
+const PILL_W = 300, PILL_H = 30;
+const PILL = 2;          // the pill window's version (older ones replace themselves)
+const ABOVE_BOTTOM = 112; // px from the window's bottom: just above Claude Code's prompt
 
 export default class Voice extends View {
   init(_props, cx) {
@@ -36,13 +39,21 @@ export default class Voice extends View {
     this.doneAt = 0;
     this.typing = false;
     if (checking()) return;
-    // Opened from the palette or keys (mod.open): open the small floating
-    // window that does the listening, and close this launcher. The window
-    // reopens by itself on every start (keep).
-    if (!props()?.pill) {
-      openOverlay({ mod: "voice", props: { pill: true }, kind: "window", key: "voice", keep: true, width: 300, height: 30, at: { x: 1100, y: 8 } });
-      closeOverlay(props()?.overlay);
+    const p = props() || {};
+    // Opening the pill (mod.open, from the palette or the installer) goes in
+    // two steps: a see-through window as big as Herdr's measures it, then the
+    // pill opens at the bottom center, near the prompt where the text appears.
+    // Drag it anywhere: Herdr remembers the spot, and it reopens on every start.
+    if (p.measure) {
+      this.measurer = true;
+      cx.timer.after(1500, () => this.place(null)); // no size reported: a fallback spot
+      return;
+    }
+    if (p.pill !== PILL) {
       this.launcher = true;
+      closeOverlay(p.overlay); // the launcher, or an older pill (top of the window)
+      if (p.pill) run("mod.open", { name: "voice" });
+      else openOverlay({ mod: "voice", props: { measure: true }, kind: "window", frame: "none", width: 1, height: 1, at: { x: 0, y: 0 } });
       return;
     }
     // Load the model now, so the first hold is quick.
@@ -55,6 +66,18 @@ export default class Voice extends View {
         else if (c === "stop") this.stop(cx);
       }
     });
+  }
+
+  place(size) {
+    if (this.placed) return;
+    this.placed = true;
+    const zoom = settings()?.zoom || 1;
+    const w = size ? size.width / zoom : 0, h = size ? size.height / zoom : 0;
+    const at = w > PILL_W && h > ABOVE_BOTTOM + PILL_H
+      ? { x: Math.round((w - PILL_W) / 2), y: Math.round(h - ABOVE_BOTTOM - PILL_H) }
+      : { x: 400, y: 600 };
+    openOverlay({ mod: "voice", props: { pill: PILL }, kind: "window", key: "voice-pill", keep: true, width: PILL_W, height: PILL_H, at });
+    closeOverlay(props()?.overlay);
   }
 
   runFile(name) { return `${home()}/.herdr-voice/run/${name}`; }
@@ -218,6 +241,7 @@ export default class Voice extends View {
   render(cx) {
     const t = theme();
     if (this.launcher) return div();
+    if (this.measurer) return div().id("measure").size_full().on_size_change((size, _cx) => { if (size?.width > 0) this.place(size); });
     const p = this.phase;
     const dot = (color) => div().w(8).h(8).rounded(4).bg(color);
     const label = (text, color = t.foreground) => div().flex_1().truncate().text_color(color).child(text);

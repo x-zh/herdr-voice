@@ -38,7 +38,7 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 ## Using it
 
-The small pill window shows what's happening:
+The small pill sits at the bottom center of the window, just above the prompt where the text appears. Drag it anywhere; Herdr remembers the spot. It shows what's happening:
 
 | Pill | Meaning |
 |---|---|
