@@ -38,7 +38,7 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 ## Using it
 
-The small pill sits at the bottom center of the window, below the prompt. It re-centers itself each time Herdr starts; after resizing the window, open **Voice typing: show the mic** from the palette to re-center it. It shows what's happening:
+A small pill appears at the bottom center of the window while you talk, and hides when idle. It re-centers itself each time Herdr starts; after resizing the window, open **Voice typing: show the mic** from the palette to re-center it. It shows what's happening:
 
 | Pill | Meaning |
 |---|---|

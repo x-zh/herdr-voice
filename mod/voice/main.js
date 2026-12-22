@@ -17,7 +17,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings, shared, setShared } from "herdr";
+import { exec, run, focused, theme, nextCommand, notify, appHome, home, readTextFile, checking, terminals, props, openOverlay, closeOverlay, settings, shared, setShared, terminalRows, writeTextFile } from "herdr";
 
 const FAST_GAP = 150;    // ms between key repeats (taps are never this close)
 const RELEASE_GAP = 350; // ms without a repeat: released
@@ -25,7 +25,20 @@ const HELPER = `${appHome()}/mods/voice/voice.mjs`;
 const BARS = 14;         // the level meter's history
 const RED = "#e5484d", AMBER = "#f5a524", GREEN = "#30a46c";
 const PILL_W = 300, PILL_H = 30;
-const PILL = 6;          // the pill window's version (older ones replace themselves)
+const LOG = `${appHome()}/data/voice-last-take.json`; // what the last take did, for debugging
+const wait = (cx, ms) => new Promise((done) => cx.timer.after(ms, () => done()));
+const squash = (s) => s.replace(/\s+/g, "");
+
+// The text at the bottom of a terminal, without spaces (wrapping and the
+// prompt box's layout don't matter), or null if it has no view here.
+function screenTail(terminal) {
+  const info = terminalRows(terminal, 0, 0);
+  if (!info) return null;
+  const from = Math.max(0, info.total - 40);
+  const r = terminalRows(terminal, from, 40);
+  return r ? squash(r.rows.map((row) => row.cells.map((c) => c.text).join("")).join("")) : null;
+}
+const PILL = 7;          // the pill window's version (older ones replace themselves)
 // Re-place the pill once per app start (or reload), so it follows a resized window.
 let placedThisRun = false;
 const MARGIN = 8;        // px from the window's bottom edge (centered across it)
@@ -87,7 +100,7 @@ export default class Voice extends View {
     const key = `voice-pill-${PILL}-${Math.round(w)}x${Math.round(h)}`;
     placedThisRun = true;
     setShared("voice.pill", key);
-    openOverlay({ mod: "voice", props: { pill: PILL, key }, kind: "window", key, keep: true, width: PILL_W, height: PILL_H, at });
+    openOverlay({ mod: "voice", props: { pill: PILL, key }, kind: "window", frame: "none", key, keep: true, width: PILL_W, height: PILL_H, at });
     closeOverlay(props()?.overlay);
   }
 
@@ -128,6 +141,8 @@ export default class Voice extends View {
     this.waiters = [];
     this.seq = 0;
     this.final = false;
+    this.t0 = Date.now();
+    this.log = [];
     cx.notify();
 
     // Release detection, the mic's "capturing" signal, the level meter and live drafts.
@@ -183,6 +198,7 @@ export default class Voice extends View {
       } else {
         this.message = res.silent ? "Heard nothing" : "";
       }
+      this.note("result", { text: res.text, error: res.error, held: [...this.held] });
       await this.settled();
       this.phase = "idle";
       if (res.text) this.doneAt = Date.now();
@@ -195,6 +211,8 @@ export default class Voice extends View {
           for (const k of keys) run("terminal.send_key", { keys: k, terminal: this.target ?? undefined });
         });
       }
+      const snapshot = JSON.stringify({ when: new Date().toISOString(), target: this.target, events: this.log }, null, 1);
+      readTextFile(LOG).then((prev) => writeTextFile(LOG, snapshot, prev ?? null)).catch(() => {});
       // Put your own clipboard back once the last paste has been read.
       cx.timer.after(800, () => { exec("node", [HELPER, "restore"]).catch(() => {}); });
     });
@@ -213,12 +231,12 @@ export default class Voice extends View {
     this.want = text;
     if (this.typing) return;
     this.typing = true;
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       try {
         while (this.want != null) {
           const next = this.want;
           this.want = null;
-          await this.typeText(next);
+          await this.typeText(cx, next);
         }
       } finally {
         this.typing = false;
@@ -232,22 +250,38 @@ export default class Voice extends View {
     return new Promise((done) => this.waiters.push(done));
   }
 
-  async typeText(text) {
+  note(event, data = {}) { this.log?.push({ ms: Date.now() - (this.t0 || 0), event, ...data }); }
+
+  async typeText(cx, text) {
     const want = Array.from(text);
     let same = 0;
     while (same < want.length && same < this.typed.length && want[same] === this.typed[same]) same++;
     const terminal = this.target ?? undefined;
-    for (let i = this.typed.length; i > same; i--) run("terminal.send_key", { keys: "backspace", terminal });
+    const back = this.typed.length - same;
+    for (let i = 0; i < back; i++) run("terminal.send_key", { keys: "backspace", terminal });
     this.typed = this.typed.slice(0, same);
     const add = want.slice(same).join("");
-    if (!add) return;
+    if (!add) { this.note("erase", { back }); if (back) await wait(cx, 60); return; }
     const r = await exec("node", [HELPER, "clip", add]).catch(() => null);
-    if (!r || r.code !== 0) return;
+    if (!r || r.code !== 0) { this.note("clip failed", { add, code: r?.code, err: r?.stderr }); return; }
     // Paste goes to the focused pane: make it the one you started in.
     const still = this.target && terminals().some((t) => t.address === this.target || t.id === this.target);
     if (still && focused()?.terminal !== this.target) run("pane.focus", { terminal: this.target });
     run("terminal.paste");
     this.typed = want;
+    // The paste lands a moment later. Wait until the screen shows it before
+    // the next backspace, paste or a waiting Enter, so none of them overtakes it.
+    const end = squash(text).slice(-12);
+    const t = Date.now();
+    let seen = null;
+    for (;;) {
+      const screen = terminal ? screenTail(terminal) : null;
+      if (screen == null) { await wait(cx, 120); seen = "no view"; break; }
+      if (!end || screen.includes(end)) { seen = "yes"; break; }
+      if (Date.now() - t > 1200) { seen = "timeout"; break; }
+      await wait(cx, 30);
+    }
+    this.note("paste", { back, add, seen, waited: Date.now() - t });
   }
 
   render(cx) {
@@ -284,10 +318,11 @@ export default class Voice extends View {
       layer = tint(GREEN, 0.25, 0.25).transition("opacity", { duration: 400 });
       row = [div().text_color(GREEN).child("✓"), label(this.message || "Done")];
     } else {
-      layer = null;
-      row = [dot(t.dim), label(this.message ? this.message : "Hold Space to talk", t.dim)];
+      return div().id("voice").size_full(); // idle: nothing shows
     }
+    // No frame from Herdr (it would show when idle too): the pill draws its own.
     return div().id("voice").relative().size_full().overflow_hidden()
+      .rounded(PILL_H / 2).bg(t.popover).border(1).border_color(t.border)
       .when(layer != null, (el) => el.child(layer))
       .child(h_flex().id("voice-row").relative().size_full().px(10).gap(8).items_center().text_size(12).children(row));
   }
