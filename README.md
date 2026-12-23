@@ -56,7 +56,7 @@ On macOS, the first time you hold Space, the system asks whether Herdr may use t
 
 - `ffmpeg`, `server`, `model`: paths to ffmpeg, `whisper-server` and the model.
 - `language`: `"auto"` (default), `"en"`, `"zh"`, …. Fixing it is a little faster and helps short takes.
-- `prompt`: a sentence whose style Whisper copies. The default gets punctuation into long takes; `"以下是普通话的句子，使用简体中文。"` makes Chinese come out in simplified characters.
+- `prompt`: a few sentences whose style and spelling Whisper copies. The default gets punctuation into long takes, and names like herdr, PostHog and Claude Code spelled right. To teach it your own names, write your own with them in it; it replaces the default. Keep it under about 150 words (Whisper reads only 224 tokens), and end with the names that matter most. `"以下是普通话的句子，使用简体中文。"` makes Chinese come out in simplified characters.
 - `input`: which microphone:
   - macOS: `":0"`, `":1"`, …. List them with `ffmpeg -f avfoundation -list_devices true -i ""`.
   - Windows: the device name, from `ffmpeg -list_devices true -f dshow -i dummy`.

@@ -37,7 +37,8 @@ async function config() {
   const base = `${home()}/.herdr-voice`;
   return {
     ffmpeg: "ffmpeg", server: "whisper-server", model: `${base}/models/ggml-large-v3-turbo-q5_0.bin`, port: 8178, language: "auto",
-    prompt: "Okay, let's see. Here's what I think:", // Whisper copies its style: without one, long takes have no punctuation
+    // Whisper copies its style and spelling: without one, long takes have no punctuation, and "herdr" comes out as "Herder".
+    prompt: "Okay, let's see. Here's what I think: ask Claude Code or Codex to use a worktree, put it behind a PostHog feature flag, fine-tune the LoRA, hillclimb the evals, deploy to Vercel, and open a PR to main. We use the herdr app, herdr-core and herdr agents.",
     ...JSON.parse((await readTextFile(`${base}/config.json`)) ?? "{}"),
   };
 }
